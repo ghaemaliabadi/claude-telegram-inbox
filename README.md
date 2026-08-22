@@ -88,13 +88,15 @@ Claude closes the messages out itself, so you still get the ✅ per message.
 
 How it arrives:
 
-- **the session is open** → the text is typed into its tmux pane with
+- **the session is open in tmux** → the text is typed into its pane with
   `send-keys`, exactly as if you'd typed it. You watch it land when you get back
   to your terminal, and Claude Code queues it if it's mid-task.
-- **the session is closed** → `claude -p --resume <id> --fork-session` continues
-  it in the background and the answer comes back to Telegram. `--fork-session`
-  is deliberate: a fresh session id can never race a live one over the same
-  transcript.
+- **anything else** — closed, or running outside tmux where there's no terminal
+  to type into → `claude -p --resume <id> --fork-session` continues it in the
+  background and the answer comes back to Telegram. `--fork-session` is
+  deliberate: a fresh session id can never race a live one over the same
+  transcript. The bot tells you which of those three it was, rather than just
+  saying "not open".
 
 Both are public interfaces — tmux and the Claude CLI. There *is* a private
 socket that Claude sessions use to message each other, and this deliberately

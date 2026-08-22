@@ -101,6 +101,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 EnvironmentFile=%h/.claude/telegram-inbox/.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/python3 $TOOL_DIR/service.py
 Restart=always
 RestartSec=5

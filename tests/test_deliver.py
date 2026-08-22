@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 logging.disable(logging.CRITICAL)
 
-from deliver import deliver, input_box_busy  # noqa: E402
+from deliver import deliver, input_box_busy, resolve_claude  # noqa: E402
 from sessions import Session  # noqa: E402
 
 
@@ -87,6 +87,57 @@ class TestTmuxDelivery(DeliverTestCase):
         result = deliver(self.session(), "hello", run=run)
         self.assertEqual(result.method, "headless")
         self.assertEqual(run.sent(), [])
+
+
+class TestFindingTheClaudeBinary(DeliverTestCase):
+    """systemd gives the daemon a bare PATH, and claude usually lives in ~/.local/bin."""
+
+    def test_the_path_is_used_when_it_has_claude(self):
+        self.assertEqual(resolve_claude(which=lambda n: "/usr/bin/claude"), "/usr/bin/claude")
+
+    def test_a_known_location_is_used_when_the_path_has_nothing(self):
+        installed = self.tmp / "claude"
+        installed.write_text("#!/bin/sh\n")
+        installed.chmod(0o755)
+        self.assertEqual(resolve_claude(which=lambda n: None, candidates=[installed]),
+                         str(installed))
+
+    def test_a_candidate_that_does_not_exist_is_skipped(self):
+        self.assertIsNone(resolve_claude(which=lambda n: None,
+                                         candidates=[self.tmp / "nope"]))
+
+    def test_the_resolved_path_is_what_gets_run(self):
+        installed = self.tmp / "claude"
+        installed.write_text("#!/bin/sh\n")
+        installed.chmod(0o755)
+        result = deliver(self.session(live=False, pane=None), "carry on", run=FakeRun(),
+                         claude_bin=str(installed))
+        self.assertEqual(result.command[0], str(installed))
+
+    def test_delivery_fails_cleanly_when_claude_cannot_be_found(self):
+        result = deliver(self.session(live=False, pane=None), "carry on",
+                         run=FakeRun(), claude_bin=None)
+        self.assertFalse(result.ok)
+        self.assertIn("claude", result.detail.lower())
+
+
+class TestWhyItWentHeadless(DeliverTestCase):
+    """The bot explains the fallback to the user, so the cause has to be exact."""
+
+    def test_a_live_session_outside_tmux_says_so(self):
+        session = self.session(pane=None)
+        self.assertEqual(deliver(session, "hi", run=FakeRun()).reason, "no_tmux")
+
+    def test_a_closed_session_says_it_is_closed(self):
+        session = self.session(live=False, pane=None)
+        self.assertEqual(deliver(session, "hi", run=FakeRun()).reason, "closed")
+
+    def test_a_pane_that_disappeared_says_so(self):
+        result = deliver(self.session(), "hi", run=FakeRun(pane_exists=False))
+        self.assertEqual(result.reason, "pane_gone")
+
+    def test_a_successful_tmux_delivery_has_no_fallback_reason(self):
+        self.assertEqual(deliver(self.session(), "hi", run=FakeRun()).reason, "")
 
 
 class TestHeadlessDelivery(DeliverTestCase):

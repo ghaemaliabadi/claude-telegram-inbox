@@ -16,7 +16,9 @@ the caller to run in the background and report on.
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,8 +30,28 @@ PROMPT_MARKER = "❯"
 # Characters the TUI paints inside an otherwise empty box.
 _BOX_FILLER = " \t\xa0  ​│┃"
 
-CLAUDE_BIN = "claude"
 TMUX_BIN = "tmux"
+
+# systemd hands a user service a bare PATH, and the Claude CLI normally lives in
+# ~/.local/bin, so "claude" alone resolves in a shell but not in the daemon.
+CLAUDE_CANDIDATES = (
+    Path.home() / ".local/bin/claude",
+    Path.home() / ".claude/local/claude",
+    Path("/usr/local/bin/claude"),
+    Path("/opt/homebrew/bin/claude"),
+)
+
+
+def resolve_claude(which=shutil.which, candidates=CLAUDE_CANDIDATES) -> str | None:
+    """Absolute path to the Claude CLI, or None if it is not installed."""
+    found = which("claude")
+    if found:
+        return found
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
 
 
 @dataclass
@@ -37,6 +59,8 @@ class Delivery:
     ok: bool
     method: str  # "tmux" | "headless" | "none"
     detail: str = ""
+    # why tmux was not used: "" | "no_tmux" | "closed" | "pane_gone"
+    reason: str = ""
     command: list[str] = field(default_factory=list)
     cwd: Path | None = None
 
@@ -87,8 +111,11 @@ def deliver(
     *,
     run=subprocess.run,
     allow_headless: bool = True,
-    claude_bin: str = CLAUDE_BIN,
+    claude_bin: str | None = "",
 ) -> Delivery:
+    """Hand `text` to `session`. `claude_bin=""` means look it up."""
+    if claude_bin == "":
+        claude_bin = resolve_claude()
     prompt = flatten(text)
     if not prompt:
         return Delivery(False, "none", "nothing to deliver")
@@ -97,8 +124,10 @@ def deliver(
     if not cwd or not cwd.is_dir():
         return Delivery(False, "none", f"the session's working directory is gone: {cwd}")
 
+    reason = "closed" if not session.live else "no_tmux"
     if session.live and session.tmux_pane:
         pane = session.tmux_pane
+        reason = "pane_gone"
         if _pane_alive(run, pane):
             if _pane_is_busy(run, pane):
                 return Delivery(
@@ -116,7 +145,14 @@ def deliver(
     if not allow_headless:
         return Delivery(
             False, "none",
-            "the session is not running and headless delivery is switched off",
+            "cannot type into that session and headless delivery is switched off",
+            reason=reason,
+        )
+    if not claude_bin:
+        return Delivery(
+            False, "none",
+            "the claude CLI was not found on PATH or in the usual places",
+            reason=reason,
         )
 
     command = [
@@ -124,7 +160,7 @@ def deliver(
         "--output-format", "json", prompt,
     ]
     return Delivery(True, "headless", f"resuming {session.short_id} in a fork",
-                    command=command, cwd=cwd)
+                    reason=reason, command=command, cwd=cwd)
 
 
 def run_headless(delivery: Delivery, timeout: int = 1800) -> str:

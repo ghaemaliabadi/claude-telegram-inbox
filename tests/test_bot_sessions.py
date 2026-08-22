@@ -208,10 +208,27 @@ class TestContinueCommand(BotSessionTestCase):
         self.command("/continue")
         self.assertIn("/sessions", self.api.sent[-1]["text"])
 
+    def test_an_empty_queue_with_nothing_to_add_is_refused(self):
+        self.command("/continue")
+        self.assertEqual(self.deliver.calls, [])
+        self.assertIn("خالی", self.api.sent[-1]["text"])
+
+    def test_an_empty_queue_still_delivers_a_written_note(self):
+        self.command("/continue بریم سراغ تست‌ها")
+        self.assertIn("بریم سراغ تست‌ها", self.deliver.calls[-1]["text"])
+
+    def test_the_fallback_reason_is_explained_not_guessed(self):
+        self.deliver.result = Delivery(True, "headless", "resuming", reason="no_tmux",
+                                       command=["claude"], cwd=Path("/tmp"))
+        self.bot.spawn_headless = lambda delivery, chat_id: None
+        self.queue()
+        self.command("/continue")
+        self.assertIn("tmux", self.api.sent[-1]["text"])
+
     def test_headless_delivery_is_announced_and_started(self):
         started = []
         self.deliver.result = Delivery(True, "headless", "resuming aaaa-111 in a fork",
-                                       command=["claude"], cwd=Path("/tmp"))
+                                       reason="closed", command=["claude"], cwd=Path("/tmp"))
         self.bot.spawn_headless = lambda delivery, chat_id: started.append(delivery)
         self.queue()
         self.command("/continue")

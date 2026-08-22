@@ -50,6 +50,13 @@ HELP = (
 TAIL_CLIP = 320
 TELEGRAM_LIMIT = 4000
 
+# why the text could not simply be typed into the session's terminal
+FALLBACK_REASONS = {
+    "no_tmux": "این سشن باز است ولی داخل tmux نیست، پس نمی‌شود در ترمینالش تایپ کرد",
+    "closed": "این سشن باز نیست",
+    "pane_gone": "پنجره‌ی tmux این سشن دیگر وجود ندارد",
+}
+
 
 def build_continue_prompt(messages, note: str = "") -> str:
     """The text handed to a Claude session by /continue.
@@ -574,6 +581,13 @@ class InboxBot:
             return
 
         pending = self.store.list_pending(session.project) if session.project else []
+        if not pending and not note.strip():
+            self._safe(
+                self.api.send_message, chat_id,
+                f"صف {session.project or session.name} خالی است؛ چیزی برای تحویل نیست.\n"
+                "یا اول فایل/پیام بفرست، یا بعد از /continue توضیح بنویس.",
+            )
+            return
         prompt = build_continue_prompt(pending, note)
         allow_headless = bool(self.store.config.get("headless", True))
         result = self.deliver(session, prompt, allow_headless=allow_headless)
@@ -582,8 +596,9 @@ class InboxBot:
             self._safe(self.api.send_message, chat_id, f"⚠️ تحویل نشد: {result.detail}")
             return
         if result.method == "headless":
+            why = FALLBACK_REASONS.get(result.reason, "نشد در ترمینال سشن تایپ کرد")
             self._safe(self.api.send_message, chat_id,
-                       f"⚙️ سشن {session.name} باز نبود؛ headless اجرا شد "
+                       f"⚙️ {why}؛ به‌جایش headless اجرا شد "
                        f"({len(pending)} پیام). نتیجه را همین‌جا می‌فرستم.")
             self.spawn_headless(result, chat_id)
             return
