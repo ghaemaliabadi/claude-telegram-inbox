@@ -1,0 +1,90 @@
+---
+name: telegram-inbox
+description: Use when the user asks to handle, process or check the messages they sent to their Telegram bot - "به پیام‌های رباتم رسیدگی کن", "پیام‌های تلگرام رو انجام بده", "check my telegram inbox", "process my bot messages", /inbox. Works through the queued messages and their photos oldest-first, then archives each and replies in Telegram.
+---
+
+# Telegram inbox
+
+The user sends tasks to a Telegram bot. A background poller files each message
+under `~/.claude/telegram-inbox/projects/<project>/pending/`, with any photos or
+documents in a sidecar folder beside it. Where the filesystem supports symlinks,
+the same folder is also reachable from inside the project as `./userMessages`;
+on network mounts such as sshfs it is not, so use the absolute paths that
+`inbox list --json` prints.
+
+## Workflow
+
+Create a todo per queued message, then work them **oldest first, one at a time**.
+
+1. **Read the queue** — `inbox list --json`. It is scoped to the project
+   containing the current directory; add `--all` when the user asks about every
+   project. Empty queue → say so and stop.
+   If `inbox status` shows a count under `unrouted`, tell the user to tap a
+   project button in Telegram; those messages cannot be routed yet.
+
+2. **For each message**
+   - Read `text`, then read **every path in `media`** with the Read tool.
+     Screenshots usually carry the real request — never skip them.
+   - Do the task properly: the usual skills apply (brainstorming for new
+     features, TDD for code, verification before claiming done).
+   - Genuinely ambiguous and you cannot proceed? `inbox ask <id> "<question>"`,
+     then leave it pending and move on.
+
+3. **Close it out** — only once the work is actually finished:
+
+   ```
+   inbox done <id> --note "<one line: what was done>"
+   ```
+
+   That replies under the original Telegram message and moves the file to
+   `done/`. Never mark done something you did not finish.
+
+   **The note is the user's only evidence that you actually understood the
+   message.** When it carried a screenshot or a file, say what you saw in it —
+   "the signup button had slipped under the footer; fixed the CSS" — not a
+   generic "done". The reply already lists what was attached; the note has to
+   prove it was read. Write the note in the language the user writes in.
+
+4. **Summarise** — what got done, what is still pending and why.
+
+## Sending something back
+
+`inbox send <file...>` uploads through the same bot, as a **document** by
+default so screenshots and charts keep full resolution (Telegram re-encodes and
+downscales anything sent as a photo). Use it whenever the user would want to
+look at a file you produced — a rendered chart, a screenshot of the change, a
+generated PDF.
+
+```
+inbox send out/chart.png --caption "revenue, last 12 months"
+inbox send a.png b.png                # several at once
+inbox send shot.png --photo           # compressed, only if size matters
+```
+
+## Commands
+
+| command | purpose |
+|---|---|
+| `inbox list [--all] [--project X] [--json]` | the queue, oldest first |
+| `inbox show <id>` | one message in full, with media paths |
+| `inbox done <id> --note "..."` | archive + reply in Telegram |
+| `inbox ask <id> "..."` | ask the user a question about it |
+| `inbox send <file...> [--caption ...]` | upload files to the user |
+| `inbox status` | queue sizes, active project, poller state |
+| `inbox projects` | known projects and their paths |
+| `inbox fetch` | one-shot poll, for when the poller is down |
+| `inbox doctor` | diagnose token / service problems |
+
+`<id>` is the Telegram message id (shown as `#42` by `inbox list`) or the file
+stem. Add `--quiet` to `done` to skip the Telegram reply.
+
+## Nothing arriving?
+
+```
+inbox doctor
+systemctl --user status telegram-inbox
+tail -30 ~/.claude/telegram-inbox/bot.log
+```
+
+The poller owns the Telegram update offset — never run a second `getUpdates`
+reader alongside it; `inbox fetch` refuses unless the service is stopped.

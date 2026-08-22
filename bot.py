@@ -1,0 +1,473 @@
+"""The polling bot: turns Telegram messages into files Claude can work through.
+
+Routing rules
+-------------
+* Only senders listed in ``config.json`` are heard at all.
+* If the sticky window (default 10 minutes, rolling) is still open, a message
+  goes straight into that project.
+* Otherwise it is parked in ``_holding`` and the bot asks which project, with
+  one button per project.  Everything parked moves across on the first tap.
+
+Durability
+----------
+An update's id is only confirmed to Telegram once its message is safely on
+disk, so a crash mid-download costs a redelivery, never a message.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+
+from store import HOLDING, InboxMessage, Store, safe_filename
+from telegram_api import DOWNLOAD_LIMIT, TelegramError
+
+LOG = logging.getLogger("telegram-inbox.bot")
+
+# Everything the bot says in Telegram is written in Persian on purpose; the
+# terminal side (the `inbox` CLI) is English. To run the bot in another
+# language, translate HELP, KIND_LABELS and the f-strings in this module.
+SEEN_HISTORY = 1000
+SAVED_REACTION = "👀"
+DONE_REACTION = "✍"
+
+HELP = (
+    "پیام‌هایت را همین‌جا بفرست (متن، عکس، فایل)؛ ذخیره می‌شوند تا کلاد "
+    "به‌ترتیب انجامشان دهد.\n\n"
+    "/projects — انتخاب پروژه\n"
+    "/project <name> — رفتن مستقیم به یک پروژه\n"
+    "/status — چند پیام در صف است\n"
+    "/help — همین راهنما"
+)
+
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+KIND_LABELS = {
+    "photo": "عکس",
+    "document": "فایل",
+    "video": "ویدیو",
+    "animation": "گیف",
+    "audio": "صدا",
+    "voice": "ویس",
+    "video_note": "ویدیو پیام",
+    "sticker": "استیکر",
+}
+
+
+def fa(number) -> str:
+    """Telegram-facing numbers read better in Persian digits."""
+    return str(number).translate(_FA_DIGITS)
+
+
+def describe(kinds: dict[str, int], has_text: bool) -> str:
+    """A short summary of what arrived, e.g. "2 photos + caption"."""
+    parts = [
+        f"{fa(count)} {KIND_LABELS.get(kind, kind)}" if count > 1
+        else KIND_LABELS.get(kind, kind)
+        for kind, count in kinds.items()
+    ]
+    if has_text:
+        parts.append("کپشن" if parts else "متن")
+    return " + ".join(parts) or "پیام خالی"
+
+
+def icon_for(kinds: dict[str, int]) -> str:
+    if "photo" in kinds:
+        return "🖼"
+    return "📎" if kinds else "📝"
+
+
+# kind -> default extension when Telegram gives us no filename
+_MEDIA_KINDS = {
+    "photo": ".jpg",
+    "document": "",
+    "video": ".mp4",
+    "animation": ".mp4",
+    "audio": ".mp3",
+    "voice": ".ogg",
+    "video_note": ".mp4",
+    "sticker": ".webp",
+}
+
+
+def _attachments(message: dict) -> list[tuple[str, str, str | None, int]]:
+    """Return ``(kind, file_id, preferred_name, size)`` for each attachment."""
+    found = []
+    photo = message.get("photo")
+    if photo:
+        largest = max(photo, key=lambda size: size.get("file_size") or 0)
+        found.append(("photo", largest["file_id"], None, largest.get("file_size") or 0))
+    for kind in ("document", "video", "animation", "audio", "voice", "video_note", "sticker"):
+        item = message.get(kind)
+        if item:
+            found.append(
+                (kind, item["file_id"], item.get("file_name"), item.get("file_size") or 0)
+            )
+    return found
+
+
+class InboxBot:
+    def __init__(self, store: Store, api, now=time.time, album_debounce: float = 2.0):
+        self.store = store
+        self.api = api
+        self.now = now
+        self.album_debounce = album_debounce
+        self._albums: dict[str, dict] = {}
+        self._durable: list[int] = []
+
+    # ------------------------------------------------------------ main loop
+    def poll_once(self, timeout: int = 0) -> int:
+        state = self.store.state
+        offset = int(state.get("offset") or 0)
+        try:
+            updates = self.api.get_updates(offset=offset, timeout=timeout)
+        except TelegramError as exc:
+            LOG.error("getUpdates: %s", exc)
+            return 0
+        except Exception as exc:  # network hiccup
+            LOG.warning("getUpdates unavailable: %s", exc)
+            return 0
+
+        seen = set(state.get("seen_update_ids") or [])
+        buffered = self._buffered_ids()
+        self._durable = []
+        highest = offset - 1
+
+        for update in updates:
+            update_id = update.get("update_id")
+            if update_id is None:
+                continue
+            highest = max(highest, update_id)
+            if update_id in seen or update_id in buffered:
+                continue
+            try:
+                self._handle(update, update_id)
+            except Exception:
+                LOG.exception("update %s failed; it will be retried", update_id)
+
+        self._flush_albums()
+
+        held = min((album["ids"][0] for album in self._albums.values()), default=None)
+        seen.update(self._durable)
+        new_offset = held if held is not None else highest + 1
+        self.store.set_state(
+            offset=max(new_offset, 0),
+            seen_update_ids=sorted(seen)[-SEEN_HISTORY:],
+        )
+        return len(self._durable)
+
+    def run_forever(self, idle_timeout: int = 45) -> None:
+        backoff = 1
+        while True:
+            timeout = 1 if self._albums else idle_timeout
+            try:
+                self.poll_once(timeout=timeout)
+                backoff = 1
+            except Exception:
+                LOG.exception("poll loop error; backing off %ss", backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+
+    # ------------------------------------------------------------- dispatch
+    def _handle(self, update: dict, update_id: int) -> None:
+        if "callback_query" in update:
+            self._on_callback(update["callback_query"])
+            self._durable.append(update_id)
+            return
+
+        message = update.get("message") or update.get("edited_message")
+        if not message:
+            self._durable.append(update_id)
+            return
+
+        sender = (message.get("from") or {}).get("id")
+        if not self._allowed(sender):
+            LOG.warning("ignoring message from unauthorised sender %s", sender)
+            self._durable.append(update_id)
+            return
+
+        text = message.get("text") or ""
+        if text.startswith("/"):
+            self._on_command(message, text)
+            self._durable.append(update_id)
+            return
+
+        group = message.get("media_group_id")
+        if group:
+            album = self._albums.setdefault(group, {"parts": [], "ids": []})
+            album["parts"].append(message)
+            album["ids"].append(update_id)
+            album["last_seen"] = self.now()
+            return  # confirmed only once the whole album is written
+
+        self._persist([message])
+        self._durable.append(update_id)
+
+    def _buffered_ids(self) -> set[int]:
+        return {i for album in self._albums.values() for i in album["ids"]}
+
+    def _flush_albums(self) -> None:
+        for group in list(self._albums):
+            album = self._albums[group]
+            if self.now() - album["last_seen"] < self.album_debounce:
+                continue
+            parts = sorted(album["parts"], key=lambda p: p["message_id"])
+            self._persist(parts)
+            self._durable.extend(album["ids"])
+            del self._albums[group]
+
+    # -------------------------------------------------------------- storing
+    def _persist(self, parts: list[dict]) -> None:
+        first = parts[0]
+        chat_id = first["chat"]["id"]
+        pieces = [(p.get("text") or p.get("caption") or "").strip() for p in parts]
+        text = "\n\n".join(p for p in pieces if p)
+
+        media, errors, kinds, names = self._collect_media(parts)
+        meta: dict = {}
+        if kinds:
+            meta["kinds"] = kinds
+        if errors:
+            meta["media_errors"] = errors
+        origin = self._describe_origin(first)
+        if origin:
+            meta["forwarded_from"] = origin
+        quoted = (first.get("reply_to_message") or {}).get("text")
+        if quoted:
+            meta["in_reply_to"] = quoted[:300]
+
+        message = InboxMessage(
+            message_id=first["message_id"],
+            chat_id=chat_id,
+            date=datetime.fromtimestamp(first["date"], timezone.utc),
+            text=text,
+            media_group_id=first.get("media_group_id"),
+            sender=(first.get("from") or {}).get("id"),
+            meta=meta,
+        )
+
+        project = self.active_project()
+        if project:
+            self.store.save(project, message, media)
+            self._extend_sticky(project)
+            self._react(chat_id, first["message_id"], SAVED_REACTION)
+            self._send_receipt(chat_id, first["message_id"], project, kinds, names,
+                               bool(text), errors)
+        else:
+            self.store.save(HOLDING, message, media)
+            self._ask_for_project(chat_id)
+
+    def _send_receipt(self, chat_id, message_id, project, kinds, names, has_text, errors):
+        """Tell the user exactly what was understood and filed."""
+        queued = len(self.store.list_pending(project))
+        lines = [
+            f"📥 ذخیره شد ← {project}",
+            f"{icon_for(kinds)} {describe(kinds, has_text)}  ·  {fa(queued)}مین پیام در صف",
+        ]
+        if names:
+            lines.append("📎 " + "، ".join(names))
+        if errors:
+            lines.append("⚠ " + "؛ ".join(errors))
+        self._safe(self.api.send_message, chat_id, "\n".join(lines),
+                   reply_to_message_id=message_id)
+
+    def _collect_media(self, parts: list[dict]):
+        """Download everything attached; report what was seen, saved and lost."""
+        media: list[tuple[str, bytes]] = []
+        errors: list[str] = []
+        counters: dict[str, int] = {}
+        kinds: dict[str, int] = {}
+        names: list[str] = []
+        used: set[str] = set()
+
+        for part in parts:
+            for kind, file_id, preferred, size in _attachments(part):
+                counters[kind] = counters.get(kind, 0) + 1
+                kinds[kind] = kinds.get(kind, 0) + 1
+                if preferred:
+                    name = safe_filename(preferred, f"{kind}-{counters[kind]}")
+                else:
+                    name = f"{kind.replace('_', '-')}-{counters[kind]}{_MEDIA_KINDS[kind]}"
+                name = self._unique(name, used)
+                if preferred:
+                    names.append(name)
+                if size and size > DOWNLOAD_LIMIT:
+                    errors.append(f"{name}: بزرگ‌تر از ۲۰ مگابایت، دانلود نشد")
+                    continue
+                blob = self._download(file_id)
+                if blob is None:
+                    errors.append(f"{name}: دانلود نشد")
+                    continue
+                media.append((name, blob))
+                used.add(name)
+        return media, errors, kinds, names
+
+    @staticmethod
+    def _unique(name: str, used: set[str]) -> str:
+        if name not in used:
+            return name
+        stem, dot, ext = name.rpartition(".")
+        stem = stem or name
+        for index in range(2, 100):
+            candidate = f"{stem}-{index}{dot}{ext}" if dot else f"{name}-{index}"
+            if candidate not in used:
+                return candidate
+        return f"{name}-{len(used)}"
+
+    def _download(self, file_id: str) -> bytes | None:
+        try:
+            info = self.api.get_file(file_id)
+            return self.api.download(info["file_path"])
+        except Exception as exc:
+            LOG.warning("could not download %s: %s", file_id, exc)
+            return None
+
+    @staticmethod
+    def _describe_origin(message: dict) -> str | None:
+        origin = message.get("forward_origin") or {}
+        chat = origin.get("chat") or origin.get("sender_chat") or {}
+        user = origin.get("sender_user") or {}
+        return (
+            chat.get("title")
+            or origin.get("sender_user_name")
+            or (user.get("first_name") if user else None)
+        )
+
+    # ---------------------------------------------------------- project flow
+    def active_project(self) -> str | None:
+        state = self.store.state
+        name = state.get("sticky_project")
+        if not name:
+            return None
+        if self.now() >= float(state.get("sticky_until") or 0):
+            return None
+        return name if name in self.store.projects() else None
+
+    def _extend_sticky(self, project: str) -> None:
+        window = float(self.store.config.get("sticky_seconds") or 600)
+        self.store.set_state(sticky_project=project, sticky_until=self.now() + window)
+
+    def _project_keyboard(self) -> dict:
+        names = sorted(self.store.projects())
+        buttons = [{"text": name, "callback_data": f"p:{name}"} for name in names]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        return {"inline_keyboard": rows or [[]]}
+
+    @staticmethod
+    def _summarise(message) -> str:
+        kinds = message.meta.get("kinds") or {}
+        return f"{icon_for(kinds)} {describe(kinds, bool(message.text))}"
+
+    def _ask_for_project(self, chat_id) -> None:
+        waiting = self.store.list_pending(HOLDING)
+        lines = [f"📥 {fa(len(waiting))} پیام در انتظار:"]
+        if len(waiting) > 5:
+            lines.append("…")
+        lines.extend(f"• {self._summarise(m)}" for m in waiting[-5:])
+        lines.append("\nمال کدام پروژه است؟")
+        text = "\n".join(lines)
+        state = self.store.state
+        prompt_id = state.get("prompt_message_id")
+        if prompt_id:
+            try:
+                self.api.edit_message_text(chat_id, prompt_id, text, self._project_keyboard())
+                return
+            except Exception as exc:
+                LOG.info("could not edit the project prompt (%s); sending a new one", exc)
+        try:
+            sent = self.api.send_message(chat_id, text, reply_markup=self._project_keyboard())
+        except Exception:
+            LOG.exception("could not ask which project this belongs to")
+            return
+        self.store.set_state(prompt_message_id=sent["message_id"], prompt_chat_id=chat_id)
+
+    def _on_callback(self, query: dict) -> None:
+        if not self._allowed((query.get("from") or {}).get("id")):
+            return
+        data = query.get("data") or ""
+        origin = query.get("message") or {}
+        chat_id = (origin.get("chat") or {}).get("id")
+        prompt_id = origin.get("message_id")
+
+        if not data.startswith("p:"):
+            self._safe(self.api.answer_callback_query, query["id"], "")
+            return
+
+        name = data[2:]
+        if name not in self.store.projects():
+            self._safe(self.api.answer_callback_query, query["id"], "چنین پروژه‌ای نیست")
+            return
+
+        moved = self.store.flush_holding(name)
+        self._extend_sticky(name)
+        self.store.set_state(prompt_message_id=None)
+        if chat_id and prompt_id:
+            self._safe(
+                self.api.edit_message_text,
+                chat_id,
+                prompt_id,
+                f"📁 {name} — {len(moved)} پیام ذخیره شد",
+            )
+        self._safe(self.api.answer_callback_query, query["id"], f"📁 {name}")
+
+    # -------------------------------------------------------------- commands
+    def _on_command(self, message: dict, text: str) -> None:
+        chat_id = message["chat"]["id"]
+        head, _, tail = text.partition(" ")
+        command = head.split("@")[0].lower()
+        argument = tail.strip()
+
+        if command in ("/start", "/help"):
+            self._safe(self.api.send_message, chat_id, HELP)
+        elif command == "/projects":
+            self._safe(
+                self.api.send_message,
+                chat_id,
+                "کدام پروژه؟",
+                reply_markup=self._project_keyboard(),
+            )
+        elif command == "/project":
+            if argument in self.store.projects():
+                moved = self.store.flush_holding(argument)
+                self._extend_sticky(argument)
+                self.store.set_state(prompt_message_id=None)
+                suffix = f" — {len(moved)} پیام منتقل شد" if moved else ""
+                self._safe(self.api.send_message, chat_id, f"📁 {argument}{suffix}")
+            else:
+                self._safe(
+                    self.api.send_message,
+                    chat_id,
+                    "این پروژه را نمی‌شناسم. یکی را انتخاب کن:",
+                    reply_markup=self._project_keyboard(),
+                )
+        elif command == "/status":
+            self._safe(self.api.send_message, chat_id, self._status_text())
+        else:
+            self._safe(self.api.send_message, chat_id, HELP)
+
+    def _status_text(self) -> str:
+        counts = self.store.counts()
+        current = self.active_project()
+        lines = [f"📁 پروژه فعلی: {current}" if current else "📁 پروژه فعلی: انتخاب نشده"]
+        if counts:
+            lines.append("")
+            lines.extend(f"• {name}: {fa(count)} پیام در صف" for name, count in counts.items())
+        else:
+            lines.append("\n✅ صف خالی است.")
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------------- utils
+    def _allowed(self, user_id) -> bool:
+        return user_id in (self.store.config.get("allowed_user_ids") or [])
+
+    def _react(self, chat_id, message_id, emoji) -> None:
+        self._safe(self.api.set_message_reaction, chat_id, message_id, emoji)
+
+    @staticmethod
+    def _safe(function, *args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except Exception as exc:
+            LOG.info("telegram call %s failed: %s", getattr(function, "__name__", "?"), exc)
+            return None
