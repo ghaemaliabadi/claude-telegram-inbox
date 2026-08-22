@@ -237,3 +237,32 @@ class TestLinkHint(StoreTestCase):
         finally:
             os.chmod(project, 0o755)
         self.assertIn("symlink", hint)
+
+
+class TestClearing(StoreTestCase):
+    def test_clearing_empties_the_pending_queue(self):
+        self.store.save("AlphaSite", msg(message_id=1))
+        self.store.save("AlphaSite", msg(message_id=2, when="2026-08-22T10:01:00Z"))
+        self.assertEqual(len(self.store.clear_pending("AlphaSite")), 2)
+        self.assertEqual(self.store.list_pending("AlphaSite"), [])
+
+    def test_cleared_messages_are_archived_not_destroyed(self):
+        self.store.save("AlphaSite", msg(message_id=1))
+        self.store.clear_pending("AlphaSite")
+        archived = self.store.list_done("AlphaSite")
+        self.assertEqual(len(archived), 1)
+        self.assertIn("cleared", archived[0].meta["done_note"].lower())
+
+    def test_clearing_keeps_the_attachments(self):
+        self.store.save("AlphaSite", msg(message_id=1), media=[("photo-1.jpg", b"x")])
+        moved = self.store.clear_pending("AlphaSite")
+        self.assertTrue((moved[0].with_suffix("") / "photo-1.jpg").exists())
+
+    def test_clearing_an_empty_queue_is_harmless(self):
+        self.assertEqual(self.store.clear_pending("AlphaSite"), [])
+
+    def test_clearing_one_project_leaves_the_others_alone(self):
+        self.store.save("AlphaSite", msg(message_id=1))
+        self.store.save("BetaShop", msg(message_id=2))
+        self.store.clear_pending("AlphaSite")
+        self.assertEqual(len(self.store.list_pending("BetaShop")), 1)

@@ -9,6 +9,7 @@
     inbox sessions [--json]                     Claude Code sessions on this box
     inbox tail <session> [-n 5]                 the tail of a conversation
     inbox deliver <session> "text"              type a prompt into a session
+    inbox clear [--project X] --yes             archive the whole queue
     inbox fetch                                 one-shot poll (daemon down)
     inbox projects | status | link | doctor     housekeeping
 
@@ -195,6 +196,21 @@ def cmd_send(store, api, args, cwd) -> int:
     return 0
 
 
+def cmd_clear(store, api, args, cwd) -> int:
+    project = _scope(store, args, cwd)
+    if not project:
+        return _fail("say which project with --project")
+    pending = store.list_pending(project)
+    if not pending:
+        print(f"{project}: already empty")
+        return 0
+    if not args.yes:
+        return _fail(f"{len(pending)} queued in {project}; pass --yes to archive them all")
+    cleared = store.clear_pending(project)
+    print(f"{project}: {len(cleared)} message(s) moved to done/")
+    return 0
+
+
 def cmd_sessions(store, api, args, cwd) -> int:
     found = args.sessions.recent(limit=args.limit)
     if args.json:
@@ -317,6 +333,7 @@ COMMANDS = {
     "list": cmd_list, "show": cmd_show, "done": cmd_done, "ask": cmd_ask,
     "send": cmd_send, "fetch": cmd_fetch, "projects": cmd_projects,
     "sessions": cmd_sessions, "tail": cmd_tail, "deliver": cmd_deliver,
+    "clear": cmd_clear,
     "status": cmd_status, "link": cmd_link, "doctor": cmd_doctor,
 }
 
@@ -349,6 +366,10 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--photo", action="store_true",
                       help="send as a compressed photo instead of a full-quality document")
     send.add_argument("--chat", type=int, help="override the destination chat id")
+
+    clearing = subparsers.add_parser("clear", help="archive every queued message")
+    clearing.add_argument("--project")
+    clearing.add_argument("--yes", action="store_true", help="required; this is not undone for you")
 
     listing_sessions = subparsers.add_parser("sessions", help="Claude Code sessions on this box")
     listing_sessions.add_argument("--json", action="store_true")

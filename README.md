@@ -12,7 +12,7 @@ type `/inbox`, and Claude reads every message oldest-first, does the work, and
 replies ✅ under each one in Telegram with what it actually did.
 
 <p align="center">
-  <img src="docs/telegram-start.jpg" width="330" alt="The bot's welcome message">
+  <img src="docs/telegram-help.jpg" width="330" alt="The bot's command list">
   &nbsp;&nbsp;
   <img src="docs/telegram-done-replies.jpg" width="330" alt="Claude replying under each message with what it did">
 </p>
@@ -71,6 +71,8 @@ keeps every conversation as JSONL under `~/.claude/projects/`. This project only
 ever **reads** those.
 
 ```
+/queue             list what is waiting — replies, so each is tappable
+/clear             archive the lot, after confirming
 /sessions          pick one — ● running, ○ closed
 /session           which one is currently selected
 /last 5            the last five messages of that conversation
@@ -81,7 +83,9 @@ Picking a session also picks its project, since a session knows its own working
 directory. If you never pick one, `/continue` uses the newest running session
 for the project you're currently sending to.
 
-`/continue` collects everything still queued for that project and hands the
+`/continue` collects everything still queued for the project **you are sending
+to** — not necessarily the one the session runs in; it says so when they differ —
+and hands the
 session a prompt with each message and the absolute path of every attachment,
 ending with an instruction to `inbox done` each one. The queue is left alone —
 Claude closes the messages out itself, so you still get the ✅ per message.
@@ -173,6 +177,8 @@ Tell Claude to use it whenever it makes something you'd want to look at.
 |---|---|
 | `/projects`, `/project <name>` | choose where messages land |
 | `/status` | how many are queued |
+| `/queue` | list the queue — each item is replied to, so tapping it jumps there |
+| `/clear` | archive the whole queue, after a confirmation |
 | `/sessions`, `/session` | choose a Claude session |
 | `/last [n]` | recent messages from it |
 | `/continue [note]` | hand it the queue |
@@ -193,7 +199,7 @@ that, translate `HELP`, `KIND_LABELS` and the f-strings in `bot.py`.
 | `service.py` | the systemd daemon, single-instance pidfile |
 | `inbox.py` | the `inbox` CLI |
 | `claude/` | the skill and the `/inbox` command, copied out by the installer |
-| `tests/` | 201 tests, no network, no real tmux, no real `claude` |
+| `tests/` | 233 tests, no network, no real tmux, no real `claude` |
 
 Python 3.9+ (developed on 3.12) and PyYAML. Nothing else.
 

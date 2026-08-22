@@ -271,6 +271,25 @@ class TestSessionCommands(CliTestCase):
         self.assertEqual(code, 1)
 
 
+class TestClear(CliTestCase):
+    def test_clear_needs_confirmation(self):
+        self.add()
+        code, out = self.run_cli("clear", "--project", "AlphaSite")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.store.list_pending()), 1)
+
+    def test_clear_with_yes_empties_the_queue(self):
+        self.add()
+        code, _ = self.run_cli("clear", "--project", "AlphaSite", "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.list_pending(), [])
+
+    def test_cleared_messages_are_archived(self):
+        self.add()
+        self.run_cli("clear", "--project", "AlphaSite", "--yes")
+        self.assertEqual(len(self.store.list_done("AlphaSite")), 1)
+
+
 class TestMaintenance(CliTestCase):
     def test_link_creates_usermessages_symlinks_for_every_project(self):
         self.run_cli("link")

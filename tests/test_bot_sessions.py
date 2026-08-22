@@ -171,6 +171,93 @@ class TestContinuePrompt(unittest.TestCase):
         self.assertTrue(build_continue_prompt([], note="carry on").strip())
 
 
+class TestContinueUsesTheQueueProject(BotSessionTestCase):
+    """The queue lives under the project you are sending to, not the session's."""
+
+    def test_it_reads_the_queue_of_the_active_project(self):
+        # messages are filed under Beta, but the only session runs in Alpha
+        self.store.set_state(sticky_project="Beta", sticky_until=9e18)
+        self.queue(project="Beta", text="fix the beta header")
+        self.command("/continue")
+        self.assertIn("fix the beta header", self.deliver.calls[-1]["text"])
+
+    def test_it_says_which_project_it_looked_in_when_empty(self):
+        self.store.set_state(sticky_project="Beta", sticky_until=9e18)
+        self.command("/continue")
+        self.assertIn("Beta", self.api.sent[-1]["text"])
+
+    def test_a_mismatch_between_queue_and_session_is_pointed_out(self):
+        self.store.set_state(sticky_project="Beta", sticky_until=9e18)
+        self.queue(project="Beta")
+        self.command("/continue")
+        self.assertIn("Alpha", self.api.sent[-1]["text"])
+
+    def test_without_a_sticky_project_it_uses_the_session_project(self):
+        self.queue(project="Alpha")
+        self.command("/continue")
+        self.assertIn("fix the header", self.deliver.calls[-1]["text"])
+
+
+class TestQueueCommand(BotSessionTestCase):
+    """Each queued item is answered as a reply, so tapping it jumps there."""
+
+    def test_every_pending_message_gets_a_reply_pointing_at_it(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        self.queue(message_id=41)
+        self.queue(message_id=42, text="and this one")
+        self.command("/queue")
+        replied = [m["reply_to_message_id"] for m in self.api.sent if m["reply_to_message_id"]]
+        self.assertIn(41, replied)
+        self.assertIn(42, replied)
+
+    def test_the_reply_names_the_id(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        self.queue(message_id=41)
+        self.command("/queue")
+        self.assertTrue(any("41" in m["text"] for m in self.api.sent))
+
+    def test_an_empty_queue_just_says_so(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        self.command("/queue")
+        self.assertEqual([m for m in self.api.sent if m["reply_to_message_id"]], [])
+
+    def test_a_huge_queue_is_capped(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        for i in range(15):
+            self.queue(message_id=100 + i)
+        self.command("/queue")
+        replies = [m for m in self.api.sent if m["reply_to_message_id"]]
+        self.assertLessEqual(len(replies), 10)
+
+
+class TestClearCommand(BotSessionTestCase):
+    def test_it_asks_before_throwing_anything_away(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        self.queue()
+        self.command("/clear")
+        self.assertIsNotNone(self.api.sent[-1]["reply_markup"])
+        self.assertEqual(len(self.store.list_pending("Alpha")), 1)
+
+    def test_confirming_empties_the_queue(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        self.queue()
+        self.command("/clear")
+        self.tap("clear:Alpha")
+        self.assertEqual(self.store.list_pending("Alpha"), [])
+
+    def test_declining_keeps_everything(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        self.queue()
+        self.command("/clear")
+        self.tap("clear:")
+        self.assertEqual(len(self.store.list_pending("Alpha")), 1)
+
+    def test_clearing_an_empty_queue_asks_nothing(self):
+        self.store.set_state(sticky_project="Alpha", sticky_until=9e18)
+        self.command("/clear")
+        self.assertIsNone(self.api.sent[-1]["reply_markup"])
+
+
 class TestContinueCommand(BotSessionTestCase):
     def test_it_delivers_to_the_detected_session(self):
         self.queue()

@@ -41,12 +41,15 @@ HELP = (
     "/projects — انتخاب پروژه\n"
     "/project <name> — رفتن مستقیم به یک پروژه\n"
     "/status — چند پیام در صف است\n"
+    "/queue — فهرست پیام‌های در صف (هرکدام ریپلای می‌شود تا بشود پرید سراغش)\n"
+    "/clear — خالی کردن صف (با تأیید)\n"
     "/sessions — انتخاب سشن کلاد\n"
     "/last [n] — چند پیام آخر آن سشن\n"
     "/continue [توضیح] — «فایل‌ها را فرستادم، کارت را ادامه بده»\n"
     "/help — همین راهنما"
 )
 
+QUEUE_REPLY_CAP = 10
 TAIL_CLIP = 320
 TELEGRAM_LIMIT = 4000
 
@@ -437,6 +440,10 @@ class InboxBot:
             self._choose_session(query, data[2:], chat_id, prompt_id)
             return
 
+        if data.startswith("clear:"):
+            self._do_clear(query, data[6:], chat_id, prompt_id)
+            return
+
         if not data.startswith("p:"):
             self._safe(self.api.answer_callback_query, query["id"], "")
             return
@@ -498,6 +505,10 @@ class InboxBot:
             self._show_tail(chat_id, argument)
         elif command == "/continue":
             self._continue(chat_id, argument)
+        elif command == "/queue":
+            self._show_queue(chat_id)
+        elif command == "/clear":
+            self._ask_to_clear(chat_id)
         else:
             self._safe(self.api.send_message, chat_id, HELP)
 
@@ -511,6 +522,63 @@ class InboxBot:
         else:
             lines.append("\n✅ صف خالی است.")
         return "\n".join(lines)
+
+    # ---------------------------------------------------------------- queue
+    def _show_queue(self, chat_id) -> None:
+        """List the queue by replying to each message, so each is tappable.
+
+        Telegram has no shareable link to a message in a private chat, so a
+        reply is the only thing that gives you a "jump to it" affordance.
+        """
+        project = self.active_project()
+        pending = self.store.list_pending(project) if project else []
+        if not pending:
+            self._safe(self.api.send_message, chat_id,
+                       f"صف {project or '—'} خالی است.")
+            return
+
+        shown = pending[:QUEUE_REPLY_CAP]
+        extra = len(pending) - len(shown)
+        header = f"📋 {fa(len(pending))} پیام در صف {project}"
+        if extra:
+            header += f" — {fa(extra)} تای اول اینجا نیست، فقط {fa(len(shown))} تای آخر ریپلای می‌شود"
+        self._safe(self.api.send_message, chat_id, header)
+
+        for index, message in enumerate(shown, 1):
+            kinds = message.meta.get("kinds") or {}
+            body = " ".join(message.text.split())[:120] or "(بدون متن)"
+            self._safe(
+                self.api.send_message, chat_id,
+                f"{fa(index)}. #{message.message_id} · {icon_for(kinds)} "
+                f"{describe(kinds, bool(message.text))}\n{body}",
+                reply_to_message_id=message.message_id,
+            )
+
+    def _ask_to_clear(self, chat_id) -> None:
+        project = self.active_project()
+        pending = self.store.list_pending(project) if project else []
+        if not pending:
+            self._safe(self.api.send_message, chat_id, f"صف {project or '—'} از قبل خالی است.")
+            return
+        self._safe(
+            self.api.send_message, chat_id,
+            f"🧹 {fa(len(pending))} پیام صف «{project}» پاک شود؟\n"
+            "(حذف نمی‌شوند؛ به پوشه‌ی انجام‌شده‌ها منتقل می‌شوند.)",
+            reply_markup={"inline_keyboard": [[
+                {"text": "بله، پاک کن", "callback_data": f"clear:{project}"},
+                {"text": "نه", "callback_data": "clear:"},
+            ]]},
+        )
+
+    def _do_clear(self, query, project, chat_id, prompt_id) -> None:
+        if not project:
+            self._safe(self.api.edit_message_text, chat_id, prompt_id, "باشد، دست نخورد.")
+            self._safe(self.api.answer_callback_query, query["id"], "")
+            return
+        cleared = self.store.clear_pending(project)
+        self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                   f"🧹 {fa(len(cleared))} پیام از صف «{project}» پاک شد.")
+        self._safe(self.api.answer_callback_query, query["id"], f"{len(cleared)} پیام")
 
     # ------------------------------------------------------------- sessions
     def selected_session(self):
@@ -580,11 +648,14 @@ class InboxBot:
                        "اول با /sessions یک سشن انتخاب کن.")
             return
 
-        pending = self.store.list_pending(session.project) if session.project else []
+        # The queue belongs to the project you are sending to, which is not
+        # necessarily the project the target session happens to run in.
+        project = self.active_project() or session.project
+        pending = self.store.list_pending(project) if project else []
         if not pending and not note.strip():
             self._safe(
                 self.api.send_message, chat_id,
-                f"صف {session.project or session.name} خالی است؛ چیزی برای تحویل نیست.\n"
+                f"صف {project or session.name} خالی است؛ چیزی برای تحویل نیست.\n"
                 "یا اول فایل/پیام بفرست، یا بعد از /continue توضیح بنویس.",
             )
             return
@@ -602,9 +673,14 @@ class InboxBot:
                        f"({len(pending)} پیام). نتیجه را همین‌جا می‌فرستم.")
             self.spawn_headless(result, chat_id)
             return
+        note_mismatch = (
+            f"\n⚠️ صف مال «{project}» است ولی این سشن در «{session.project}» کار می‌کند؛ "
+            "مسیر فایل‌ها مطلق است پس مشکلی نیست، فقط حواست باشد."
+            if project and session.project and project != session.project else ""
+        )
         self._safe(self.api.send_message, chat_id,
                    f"▶️ به سشن {session.name} تحویل شد — {result.detail} "
-                   f"({len(pending)} پیام در صف)")
+                   f"({len(pending)} پیام از صف {project}){note_mismatch}")
 
     def spawn_headless(self, delivery, chat_id) -> None:
         """Run a headless continuation off-thread and post the result back."""

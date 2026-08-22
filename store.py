@@ -354,6 +354,13 @@ class Store:
             {"done_at": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "done_note": note},
         )
 
+    def clear_pending(self, project: str) -> list[Path]:
+        """Empty a queue without losing anything: everything moves to done/."""
+        return [
+            self.mark_done(message.path, note="cleared from Telegram")
+            for message in self.list_pending(project)
+        ]
+
     def flush_holding(self, project: str) -> list[Path]:
         self._ensure_dirs(project)
         moved = []
