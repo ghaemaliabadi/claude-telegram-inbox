@@ -285,10 +285,38 @@ class TestContinueCommand(BotSessionTestCase):
         self.assertEqual(len(self.store.list_pending("Alpha")), 1)
 
     def test_a_refusal_is_reported_and_nothing_is_claimed(self):
-        self.deliver.result = Delivery(False, "none", "pane is busy")
+        self.deliver.result = Delivery(False, "none", "pane is busy", reason="busy")
         self.queue()
         self.command("/continue")
-        self.assertIn("pane is busy", self.api.sent[-1]["text"])
+        self.assertNotIn("pane is busy", self.api.sent[-1]["text"])  # English detail, not for chat
+        self.assertIn("تایپ", self.api.sent[-1]["text"])
+
+    def test_an_unclear_pane_says_a_dialog_may_be_open(self):
+        self.deliver.result = Delivery(False, "none", "cannot read the box", reason="unclear")
+        self.queue()
+        self.command("/continue")
+        self.assertIn("دیالوگ", self.api.sent[-1]["text"])
+
+    def test_a_busy_pane_tells_the_user_how_to_override(self):
+        self.deliver.result = Delivery(False, "none", "pane is busy", reason="busy")
+        self.queue()
+        self.command("/continue")
+        self.assertIn("/continue!", self.api.sent[-1]["text"])
+
+    def test_the_bang_form_forces_delivery(self):
+        self.queue()
+        self.command("/continue!")
+        self.assertTrue(self.deliver.calls[-1]["force"])
+
+    def test_the_plain_form_does_not_force(self):
+        self.queue()
+        self.command("/continue")
+        self.assertFalse(self.deliver.calls[-1]["force"])
+
+    def test_the_bang_form_still_passes_a_note(self):
+        self.queue()
+        self.command("/continue! و از موبایل شروع کن")
+        self.assertIn("و از موبایل شروع کن", self.deliver.calls[-1]["text"])
 
     def test_with_no_session_it_asks_which_one(self):
         self.bot.sessions = FakeSessions([])

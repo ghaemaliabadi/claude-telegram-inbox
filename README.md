@@ -77,6 +77,7 @@ ever **reads** those.
 /session           which one is currently selected
 /last 5            the last five messages of that conversation
 /continue [note]   "I sent you files, they're at …, carry on"
+/continue! [note]  same, ignoring the "is the box free?" check
 ```
 
 Picking a session also picks its project, since a session knows its own working
@@ -128,9 +129,15 @@ already see"), and delivery refuses outright if the session's working directory
 has moved or was never recorded.
 
 One honest limitation: `send-keys` appends to whatever is already in the pane's
-input box. There's a best-effort check that refuses when it looks like you're
-mid-sentence, but it reads the rendered terminal, so an odd theme or a resize
-can fool it.
+input box, so before typing it reads the box and classifies it as **empty**,
+**draft** (you're mid-sentence) or **unknown** — the last one meaning it isn't
+looking at an input box at all, usually because a dialog is open. Claude Code
+uses `❯` to mark the selected option in its modals too, so "unknown" is
+genuinely "don't type here". It only proceeds on *empty*.
+
+That's still a heuristic over rendered text, so it can be wrong in both
+directions — which is why it is never a dead end. `/continue!` (with the bang)
+skips the check and types anyway.
 
 ## Install
 
@@ -182,6 +189,7 @@ Tell Claude to use it whenever it makes something you'd want to look at.
 | `/sessions`, `/session` | choose a Claude session |
 | `/last [n]` | recent messages from it |
 | `/continue [note]` | hand it the queue |
+| `/continue! [note]` | same, but type even if the box looks occupied |
 | `/help` | all of the above |
 
 The bot speaks Persian. Everything on the terminal side is English. To change
@@ -199,7 +207,7 @@ that, translate `HELP`, `KIND_LABELS` and the f-strings in `bot.py`.
 | `service.py` | the systemd daemon, single-instance pidfile |
 | `inbox.py` | the `inbox` CLI |
 | `claude/` | the skill and the `/inbox` command, copied out by the installer |
-| `tests/` | 233 tests, no network, no real tmux, no real `claude` |
+| `tests/` | 249 tests, no network, no real tmux, no real `claude` |
 
 Python 3.9+ (developed on 3.12) and PyYAML. Nothing else.
 

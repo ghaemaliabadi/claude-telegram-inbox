@@ -27,6 +27,11 @@ LOG = logging.getLogger("telegram-inbox.deliver")
 
 # The Claude Code input box is the last line beginning with this marker.
 PROMPT_MARKER = "❯"
+# The TUI fences the input box with horizontal rules. Reading the region
+# between the last two is steadier than guessing from the last line that
+# happens to contain the marker, and it catches a draft that has wrapped.
+_RULE_CHARS = "─━┄┈"
+_MIN_RULE = 8
 # Characters the TUI paints inside an otherwise empty box.
 _BOX_FILLER = " \t\xa0  ​│┃"
 
@@ -70,18 +75,43 @@ def flatten(text: str) -> str:
     return " ".join(text.split())
 
 
-def input_box_busy(pane_text: str) -> bool:
-    """True when something is already typed at the session's prompt.
+def _is_rule(line: str) -> bool:
+    """A box border, including the titled kind: "──── karno ────"."""
+    solid = line.strip()
+    if not solid:
+        return False
+    drawn = sum(1 for c in solid if c in _RULE_CHARS)
+    visible = sum(1 for c in solid if not c.isspace())
+    return drawn >= _MIN_RULE and drawn >= visible * 0.6
 
-    Best effort only: it reads the rendered pane, so an unusual theme or a
-    resized window can fool it. It is here to avoid concatenating our text onto
-    a half-written thought, not as a guarantee.
+
+def input_box_state(pane_text: str) -> str:
+    """What the session's prompt looks like: "empty", "draft" or "unknown".
+
+    The input box is the region the TUI fences between two horizontal rules.
+    When those rules are not there we are not looking at an input box at all —
+    a modal is open (Claude Code also uses "❯" to mark the selected option in
+    its dialogs), or the pane has not painted yet. That is "unknown" rather
+    than "empty", because typing a prompt into a dialog answers the dialog.
+
+    Best effort either way: it reads rendered output, so callers must be able
+    to override it.
     """
-    for line in reversed(pane_text.splitlines()):
-        if PROMPT_MARKER in line:
-            typed = line.split(PROMPT_MARKER, 1)[1]
-            return bool(typed.strip(_BOX_FILLER).strip())
-    return False
+    lines = pane_text.splitlines()
+    rules = [i for i, line in enumerate(lines) if _is_rule(line)]
+    if len(rules) < 2:
+        return "unknown"
+    region = lines[rules[-2] + 1:rules[-1]]
+    content = " ".join(region)
+    if PROMPT_MARKER not in content:
+        return "unknown"
+    typed = content.split(PROMPT_MARKER, 1)[1]
+    return "draft" if typed.strip(_BOX_FILLER).strip() else "empty"
+
+
+def input_box_busy(pane_text: str) -> bool:
+    """True unless the prompt is provably an empty input box."""
+    return input_box_state(pane_text) != "empty"
 
 
 def _tmux(run, *args, timeout: int = 10):
@@ -97,12 +127,12 @@ def _pane_alive(run, pane: str) -> bool:
     return result.returncode == 0 and pane in (result.stdout or "")
 
 
-def _pane_is_busy(run, pane: str) -> bool:
+def _pane_state(run, pane: str) -> str:
     try:
         result = _tmux(run, "capture-pane", "-p", "-t", pane)
     except Exception:
-        return False
-    return input_box_busy(result.stdout or "")
+        return "unknown"
+    return input_box_state(result.stdout or "")
 
 
 def deliver(
@@ -112,8 +142,13 @@ def deliver(
     run=subprocess.run,
     allow_headless: bool = True,
     claude_bin: str | None = "",
+    force: bool = False,
 ) -> Delivery:
-    """Hand `text` to `session`. `claude_bin=""` means look it up."""
+    """Hand `text` to `session`. `claude_bin=""` means look it up.
+
+    `force` skips the "is something already typed there" guard, which is a
+    heuristic over rendered output and can be wrong in both directions.
+    """
     if claude_bin == "":
         claude_bin = resolve_claude()
     prompt = flatten(text)
@@ -129,10 +164,19 @@ def deliver(
         pane = session.tmux_pane
         reason = "pane_gone"
         if _pane_alive(run, pane):
-            if _pane_is_busy(run, pane):
+            state = "empty" if force else _pane_state(run, pane)
+            if state == "draft":
                 return Delivery(
                     False, "none",
-                    f"something is already typed in pane {pane}; clear it and try again",
+                    f"something is already typed in pane {pane}; clear it or force",
+                    reason="busy",
+                )
+            if state == "unknown":
+                return Delivery(
+                    False, "none",
+                    f"pane {pane} is not showing an empty prompt "
+                    "(a dialog may be open); answer it or force",
+                    reason="unclear",
                 )
             try:
                 _tmux(run, "send-keys", "-t", pane, "-l", "--", prompt)

@@ -10,14 +10,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 logging.disable(logging.CRITICAL)
 
-from deliver import deliver, input_box_busy, resolve_claude  # noqa: E402
+from deliver import (deliver, input_box_busy, input_box_state,  # noqa: E402
+                     resolve_claude)
 from sessions import Session  # noqa: E402
+
+
+# what a real Claude pane looks like with an empty prompt
+EMPTY_BOX = "\u2500" * 40 + "\n\u276f \xa0\n" + "\u2500" * 40 + "\n"
 
 
 class FakeRun:
     """Stands in for subprocess.run; scripted per tmux subcommand."""
 
-    def __init__(self, pane_exists=True, pane_text="❯ \xa0"):
+    def __init__(self, pane_exists=True, pane_text=EMPTY_BOX):
         self.calls: list[list[str]] = []
         self.pane_exists = pane_exists
         self.pane_text = pane_text
@@ -77,7 +82,7 @@ class TestTmuxDelivery(DeliverTestCase):
         self.assertIn("line three", typed)
 
     def test_a_half_typed_prompt_in_the_pane_blocks_delivery(self):
-        run = FakeRun(pane_text="❯ half written thought")
+        run = FakeRun(pane_text="\u2500" * 40 + "\n❯ half written thought\n" + "\u2500" * 40)
         result = deliver(self.session(), "hello", run=run)
         self.assertFalse(result.ok)
         self.assertEqual(run.sent(), [])
@@ -191,19 +196,86 @@ class TestRefusals(DeliverTestCase):
         self.assertFalse(result.ok)
 
 
+RULE = "─" * 40
+
+
 class TestInputBoxDetection(unittest.TestCase):
+    """The box is the region between the last two rule lines the TUI draws."""
+
     def test_an_empty_prompt_box_is_not_busy(self):
-        self.assertFalse(input_box_busy("some output\n───────\n❯ \xa0\n───────\n"))
+        self.assertFalse(input_box_busy(f"some output\n{RULE}\n❯ \xa0\n{RULE}\n"))
 
     def test_typed_text_makes_it_busy(self):
-        self.assertTrue(input_box_busy("───────\n❯ fix the thing\n───────\n"))
+        self.assertTrue(input_box_busy(f"{RULE}\n❯ fix the thing\n{RULE}\n"))
 
-    def test_only_the_last_prompt_line_counts(self):
-        pane = "❯ /ultrareview\n  ...output...\n───────\n❯ \xa0\n───────\n"
+    def test_an_echoed_command_above_the_box_is_ignored(self):
+        pane = f"❯ /ultrareview\n  ...output...\n{RULE}\n❯ \xa0\n{RULE}\n"
         self.assertFalse(input_box_busy(pane))
 
-    def test_a_pane_with_no_prompt_marker_is_not_busy(self):
-        self.assertFalse(input_box_busy("just some scrollback\n"))
+    def test_a_draft_that_wrapped_onto_more_lines_is_still_seen(self):
+        pane = f"{RULE}\n❯ the first half of a long\n  and here is the rest\n{RULE}\n"
+        self.assertTrue(input_box_busy(pane))
+
+    def test_the_status_line_under_the_box_is_not_a_draft(self):
+        pane = (f"{RULE}\n❯ \xa0\n{RULE}\n"
+                "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt\n")
+        self.assertFalse(input_box_busy(pane))
+
+    def test_an_open_dialog_is_not_mistaken_for_a_draft(self):
+        # "❯" also marks the selected option in Claude Code's modals
+        trust = ("─" * 40 + "\n Quick safety check: is this a project you trust?\n"
+                 " ❯ 1. Yes, I trust this folder\n   2. No, exit\n"
+                 " Enter to confirm · Esc to cancel\n")
+        self.assertEqual(input_box_state(trust), "unknown")
+
+    def test_a_pane_that_has_not_painted_yet_is_unknown(self):
+        self.assertEqual(input_box_state("\n\n\n"), "unknown")
+
+    def test_a_titled_border_still_counts_as_the_box_edge(self):
+        # Claude Code writes the session name into the top border
+        titled = "─" * 30 + " karno " + "─" * 30
+        self.assertEqual(input_box_state(f"{titled}\n❯ \xa0\n{RULE}\n"), "empty")
+        self.assertEqual(input_box_state(f"{titled}\n❯ hello\n{RULE}\n"), "draft")
+
+    def test_prose_is_not_mistaken_for_a_border(self):
+        prose = "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"
+        self.assertEqual(input_box_state(f"{prose}\n❯ \xa0\n{prose}\n"), "unknown")
+
+    def test_the_three_states_are_named(self):
+        self.assertEqual(input_box_state(f"{RULE}\n❯ \xa0\n{RULE}\n"), "empty")
+        self.assertEqual(input_box_state(f"{RULE}\n❯ hello\n{RULE}\n"), "draft")
+
+    def test_busy_is_true_for_anything_that_is_not_a_clean_empty_box(self):
+        self.assertFalse(input_box_busy(f"{RULE}\n❯ \xa0\n{RULE}\n"))
+        self.assertTrue(input_box_busy(f"{RULE}\n❯ hello\n{RULE}\n"))
+        self.assertTrue(input_box_busy("just some scrollback\n"))
+
+
+class TestForcingPastTheBusyCheck(DeliverTestCase):
+    """A rendered-text heuristic must never be a dead end."""
+
+    def test_a_draft_in_the_box_refuses_by_default(self):
+        run = FakeRun(pane_text=f"{RULE}\n❯ half a thought\n{RULE}\n")
+        result = deliver(self.session(), "hello", run=run)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "busy")
+
+    def test_an_unreadable_pane_refuses_with_its_own_reason(self):
+        run = FakeRun(pane_text=" ❯ 1. Yes, I trust this folder\n   2. No, exit\n")
+        result = deliver(self.session(), "hello", run=run)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "unclear")
+
+    def test_force_types_anyway(self):
+        run = FakeRun(pane_text=f"{RULE}\n❯ half a thought\n{RULE}\n")
+        result = deliver(self.session(), "hello", run=run, force=True)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.method, "tmux")
+
+    def test_force_does_not_skip_the_pane_existence_check(self):
+        run = FakeRun(pane_exists=False)
+        result = deliver(self.session(), "hello", run=run, force=True)
+        self.assertEqual(result.method, "headless")
 
 
 if __name__ == "__main__":

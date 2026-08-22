@@ -73,7 +73,9 @@ inbox deliver karno "..."   # type a prompt into it
 ```
 
 `inbox deliver` types into a live session's tmux pane, or resumes a closed one
-headlessly. Only use it when the user actually asks you to hand work to another
+headlessly. It refuses when that pane is not showing an empty prompt — a draft
+half-typed, or a dialog open — because Claude Code marks modal options with the
+same `❯` the input box uses. Only use it when the user actually asks you to hand work to another
 session — never to talk to yourself.
 
 If a message arrived through `/continue`, the user has already told a session

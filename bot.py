@@ -54,6 +54,14 @@ TAIL_CLIP = 320
 TELEGRAM_LIMIT = 4000
 
 # why the text could not simply be typed into the session's terminal
+REFUSAL_REASONS = {
+    "busy": "چیزی در کادر ورودی آن سشن تایپ شده و نمی‌خواهم رویش بنویسم.\n"
+            "یا پاکش کن، یا /continue! بزن تا با اجبار بفرستم.",
+    "unclear": "کادر ورودی آن سشن خالی به نظر نمی‌رسد — احتمالاً یک دیالوگ باز است "
+               "(اجازه‌ی دسترسی، تأیید پوشه، انتخاب مدل …).\n"
+               "اول جوابش را بده، یا اگر مطمئنی /continue! بزن.",
+}
+
 FALLBACK_REASONS = {
     "no_tmux": "این سشن باز است ولی داخل tmux نیست، پس نمی‌شود در ترمینالش تایپ کرد",
     "closed": "این سشن باز نیست",
@@ -503,8 +511,8 @@ class InboxBot:
             self._safe(self.api.send_message, chat_id, self._session_text())
         elif command == "/last":
             self._show_tail(chat_id, argument)
-        elif command == "/continue":
-            self._continue(chat_id, argument)
+        elif command in ("/continue", "/continue!"):
+            self._continue(chat_id, argument, force=command.endswith("!"))
         elif command == "/queue":
             self._show_queue(chat_id)
         elif command == "/clear":
@@ -641,7 +649,7 @@ class InboxBot:
             text = text[:TELEGRAM_LIMIT] + "…"
         self._safe(self.api.send_message, chat_id, text)
 
-    def _continue(self, chat_id, note) -> None:
+    def _continue(self, chat_id, note, force: bool = False) -> None:
         session = self.selected_session()
         if not session:
             self._safe(self.api.send_message, chat_id,
@@ -661,10 +669,12 @@ class InboxBot:
             return
         prompt = build_continue_prompt(pending, note)
         allow_headless = bool(self.store.config.get("headless", True))
-        result = self.deliver(session, prompt, allow_headless=allow_headless)
+        result = self.deliver(session, prompt, allow_headless=allow_headless, force=force)
 
         if not result.ok:
-            self._safe(self.api.send_message, chat_id, f"⚠️ تحویل نشد: {result.detail}")
+            # deliver() speaks English for the terminal; the chat gets Persian.
+            why = REFUSAL_REASONS.get(result.reason) or result.detail
+            self._safe(self.api.send_message, chat_id, f"⚠️ تحویل نشد.\n{why}")
             return
         if result.method == "headless":
             why = FALLBACK_REASONS.get(result.reason, "نشد در ترمینال سشن تایپ کرد")
