@@ -30,7 +30,7 @@ A small `systemd` service long-polls `getUpdates` and writes each message to
 disk as one Markdown file, with any photos in a folder next to it:
 
 ```
-~/.claude/telegram-inbox/projects/MySite/pending/2026-08-22T14-23-22Z--42.md
+<img width="438" height="263" alt="image" src="https://github.com/user-attachments/assets/9dde87c6-1027-4569-b297-f6c8199c970c" />
 ~/.claude/telegram-inbox/projects/MySite/pending/2026-08-22T14-23-22Z--42/photo-1.jpg
 ```
 
