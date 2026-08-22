@@ -61,6 +61,26 @@ inbox send a.png b.png                # several at once
 inbox send shot.png --photo           # compressed, only if size matters
 ```
 
+## Sessions on this machine
+
+The bot can also look at the other Claude Code sessions running here, so the
+user may ask things like "what was I doing in the karno session".
+
+```
+inbox sessions              # what is running (●) and what is merely recent (○)
+inbox tail karno -n 5       # the last turns of that conversation
+inbox deliver karno "..."   # type a prompt into it
+```
+
+`inbox deliver` types into a live session's tmux pane, or resumes a closed one
+headlessly. Only use it when the user actually asks you to hand work to another
+session — never to talk to yourself.
+
+If a message arrived through `/continue`, the user has already told a session
+"the files are at these paths, carry on". Treat those paths as the subject of
+the request and still `inbox done` each queued message when the work is
+finished.
+
 ## Commands
 
 | command | purpose |
@@ -70,6 +90,9 @@ inbox send shot.png --photo           # compressed, only if size matters
 | `inbox done <id> --note "..."` | archive + reply in Telegram |
 | `inbox ask <id> "..."` | ask the user a question about it |
 | `inbox send <file...> [--caption ...]` | upload files to the user |
+| `inbox sessions [--json]` | Claude Code sessions on this machine |
+| `inbox tail <session> [-n 5]` | the tail of a conversation |
+| `inbox deliver <session> "..."` | type a prompt into a session |
 | `inbox status` | queue sizes, active project, poller state |
 | `inbox projects` | known projects and their paths |
 | `inbox fetch` | one-shot poll, for when the poller is down |

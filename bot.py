@@ -17,9 +17,12 @@ disk, so a crash mid-download costs a redelivery, never a message.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 
+from deliver import deliver as deliver_prompt, run_headless
+from sessions import SessionIndex
 from store import HOLDING, InboxMessage, Store, safe_filename
 from telegram_api import DOWNLOAD_LIMIT, TelegramError
 
@@ -38,8 +41,38 @@ HELP = (
     "/projects — انتخاب پروژه\n"
     "/project <name> — رفتن مستقیم به یک پروژه\n"
     "/status — چند پیام در صف است\n"
+    "/sessions — انتخاب سشن کلاد\n"
+    "/last [n] — چند پیام آخر آن سشن\n"
+    "/continue [توضیح] — «فایل‌ها را فرستادم، کارت را ادامه بده»\n"
     "/help — همین راهنما"
 )
+
+TAIL_CLIP = 320
+TELEGRAM_LIMIT = 4000
+
+
+def build_continue_prompt(messages, note: str = "") -> str:
+    """The text handed to a Claude session by /continue.
+
+    Written in Persian because it is the user speaking to their own session.
+    """
+    lines = []
+    if messages:
+        lines.append("چند فایل/پیام در تلگرام برایت فرستادم؛ روی همین سیستم ذخیره شده‌اند:")
+        for message in messages:
+            head = " ".join((message.text or "(بدون متن)").split())[:200]
+            lines.append(f"• #{message.message_id} — «{head}»")
+            for attachment in message.media_paths():
+                lines.append(f"    {attachment}")
+        lines.append(
+            "کارت را بر همین اساس ادامه بده. عکس‌ها را هم حتماً باز کن و ببین. "
+            "بعد از انجام هرکدام، inbox done <id> --note \"...\" بزن."
+        )
+    if note:
+        lines.append(note)
+    if not lines:
+        lines.append("کارت را ادامه بده.")
+    return "\n".join(lines)
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
@@ -108,11 +141,14 @@ def _attachments(message: dict) -> list[tuple[str, str, str | None, int]]:
 
 
 class InboxBot:
-    def __init__(self, store: Store, api, now=time.time, album_debounce: float = 2.0):
+    def __init__(self, store: Store, api, now=time.time, album_debounce: float = 2.0,
+                 sessions=None, deliver=deliver_prompt):
         self.store = store
         self.api = api
         self.now = now
         self.album_debounce = album_debounce
+        self.sessions = sessions if sessions is not None else SessionIndex(store)
+        self.deliver = deliver
         self._albums: dict[str, dict] = {}
         self._durable: list[int] = []
 
@@ -390,6 +426,10 @@ class InboxBot:
         chat_id = (origin.get("chat") or {}).get("id")
         prompt_id = origin.get("message_id")
 
+        if data.startswith("s:"):
+            self._choose_session(query, data[2:], chat_id, prompt_id)
+            return
+
         if not data.startswith("p:"):
             self._safe(self.api.answer_callback_query, query["id"], "")
             return
@@ -443,6 +483,14 @@ class InboxBot:
                 )
         elif command == "/status":
             self._safe(self.api.send_message, chat_id, self._status_text())
+        elif command == "/sessions":
+            self._offer_sessions(chat_id)
+        elif command == "/session":
+            self._safe(self.api.send_message, chat_id, self._session_text())
+        elif command == "/last":
+            self._show_tail(chat_id, argument)
+        elif command == "/continue":
+            self._continue(chat_id, argument)
         else:
             self._safe(self.api.send_message, chat_id, HELP)
 
@@ -456,6 +504,101 @@ class InboxBot:
         else:
             lines.append("\n✅ صف خالی است.")
         return "\n".join(lines)
+
+    # ------------------------------------------------------------- sessions
+    def selected_session(self):
+        """The session the user picked, else the best guess for this project."""
+        reference = self.store.state.get("selected_session")
+        chosen = self.sessions.find(reference) if reference else None
+        return chosen or self.sessions.latest(self.active_project())
+
+    def _offer_sessions(self, chat_id) -> None:
+        found = self.sessions.recent(limit=12)
+        if not found:
+            self._safe(self.api.send_message, chat_id, "هیچ سشنی پیدا نشد.")
+            return
+        buttons = [[{"text": s.label, "callback_data": f"s:{s.session_id}"}] for s in found]
+        self._safe(self.api.send_message, chat_id, "کدام سشن؟",
+                   reply_markup={"inline_keyboard": buttons})
+
+    def _choose_session(self, query, reference, chat_id, prompt_id) -> None:
+        session = self.sessions.find(reference)
+        if not session:
+            self._safe(self.api.answer_callback_query, query["id"], "این سشن دیگر نیست")
+            return
+        self.store.set_state(selected_session=session.session_id)
+        if session.project:
+            self._extend_sticky(session.project)
+        if chat_id and prompt_id:
+            self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                       f"🧠 {session.label}")
+        self._safe(self.api.answer_callback_query, query["id"], session.name)
+
+    def _session_text(self) -> str:
+        session = self.selected_session()
+        if not session:
+            return "هیچ سشنی پیدا نشد. /sessions"
+        state = "در حال اجرا" if session.live else "بسته"
+        pane = f" · {session.tmux_pane}" if session.tmux_pane else ""
+        return f"🧠 {session.name}\n{session.project or session.cwd} · {state}{pane}"
+
+    def _show_tail(self, chat_id, argument) -> None:
+        session = self.selected_session()
+        if not session:
+            self._safe(self.api.send_message, chat_id, "هیچ سشنی پیدا نشد. /sessions")
+            return
+        count = int(argument) if argument.strip().isdigit() else 5
+        turns = self.sessions.tail(session, count)
+        if not turns:
+            self._safe(self.api.send_message, chat_id,
+                       f"🧠 {session.name}\nهنوز پیامی در این سشن نیست.")
+            return
+        lines = [f"🧠 {session.label}", "—" * 12]
+        for turn in turns:
+            who = "👤" if turn.role == "user" else "🤖"
+            stamp = turn.at.strftime("%H:%M") if turn.at else ""
+            body = " ".join(turn.text.split())
+            if len(body) > TAIL_CLIP:
+                body = body[:TAIL_CLIP] + "…"
+            lines.append(f"{who} {stamp} {body}".strip())
+        text = "\n\n".join(lines)
+        if len(text) > TELEGRAM_LIMIT:
+            text = text[:TELEGRAM_LIMIT] + "…"
+        self._safe(self.api.send_message, chat_id, text)
+
+    def _continue(self, chat_id, note) -> None:
+        session = self.selected_session()
+        if not session:
+            self._safe(self.api.send_message, chat_id,
+                       "اول با /sessions یک سشن انتخاب کن.")
+            return
+
+        pending = self.store.list_pending(session.project) if session.project else []
+        prompt = build_continue_prompt(pending, note)
+        allow_headless = bool(self.store.config.get("headless", True))
+        result = self.deliver(session, prompt, allow_headless=allow_headless)
+
+        if not result.ok:
+            self._safe(self.api.send_message, chat_id, f"⚠️ تحویل نشد: {result.detail}")
+            return
+        if result.method == "headless":
+            self._safe(self.api.send_message, chat_id,
+                       f"⚙️ سشن {session.name} باز نبود؛ headless اجرا شد "
+                       f"({len(pending)} پیام). نتیجه را همین‌جا می‌فرستم.")
+            self.spawn_headless(result, chat_id)
+            return
+        self._safe(self.api.send_message, chat_id,
+                   f"▶️ به سشن {session.name} تحویل شد — {result.detail} "
+                   f"({len(pending)} پیام در صف)")
+
+    def spawn_headless(self, delivery, chat_id) -> None:
+        """Run a headless continuation off-thread and post the result back."""
+        def worker():
+            output = run_headless(delivery)
+            body = output.strip() or "(بدون خروجی)"
+            self._safe(self.api.send_message, chat_id, f"⚙️ نتیجه:\n{body[:TELEGRAM_LIMIT]}")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ---------------------------------------------------------------- utils
     def _allowed(self, user_id) -> bool:

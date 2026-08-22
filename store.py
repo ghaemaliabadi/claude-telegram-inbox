@@ -390,6 +390,7 @@ class Store:
             "sticky_until": 0.0,
             "seen_update_ids": [],
             "prompt_message_id": None,
+            "selected_session": None,
         }
         if self.state_path.exists():
             try:

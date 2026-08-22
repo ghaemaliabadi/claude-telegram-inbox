@@ -24,6 +24,9 @@ BOT_COMMANDS = [
     {"command": "projects", "description": "انتخاب پروژه"},
     {"command": "project", "description": "رفتن مستقیم به یک پروژه"},
     {"command": "status", "description": "چند پیام در صف است"},
+    {"command": "sessions", "description": "انتخاب سشن کلاد"},
+    {"command": "last", "description": "چند پیام آخر آن سشن"},
+    {"command": "continue", "description": "فایل‌ها را فرستادم، کارت را ادامه بده"},
     {"command": "help", "description": "راهنما"},
 ]
 

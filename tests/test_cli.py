@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 logging.disable(logging.CRITICAL)
 
-from fakes import ALLOWED, FakeTelegram, text_update  # noqa: E402
+from fakes import (ALLOWED, FakeDeliver, FakeSessions, FakeTelegram,  # noqa: E402
+                   text_update)
 import inbox  # noqa: E402
 from store import InboxMessage, Store  # noqa: E402
 
@@ -47,7 +48,9 @@ class CliTestCase(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()):
             code = inbox.main(
-                list(argv), store=self.store, api=self.api, cwd=cwd or self.tmp
+                list(argv), store=self.store, api=self.api, cwd=cwd or self.tmp,
+                sessions=getattr(self, "sessions", None),
+                deliver=getattr(self, "deliver", None),
             )
         return code, out.getvalue()
 
@@ -218,6 +221,54 @@ class TestSend(CliTestCase):
         code, _ = self.run_cli("send", str(self.tmp / "nope.png"))
         self.assertEqual(code, 1)
         self.assertEqual(self.api.uploads, [])
+
+
+class TestSessionCommands(CliTestCase):
+    def setUp(self):
+        super().setUp()
+        from sessions import Session, Turn
+        self.alpha = Session("aaaa-1111", "alpha-1", self.workspace / "AlphaSite",
+                             live=True, tmux_pane="%7", project="AlphaSite")
+        self.sessions = FakeSessions([self.alpha],
+                                     turns=[Turn("user", "fix it"), Turn("assistant", "fixed")])
+        self.deliver = FakeDeliver()
+
+    def test_sessions_lists_what_is_running(self):
+        _, out = self.run_cli("sessions")
+        self.assertIn("alpha-1", out)
+        self.assertIn("AlphaSite", out)
+
+    def test_sessions_json_is_machine_readable(self):
+        _, out = self.run_cli("sessions", "--json")
+        payload = json.loads(out)
+        self.assertEqual(payload[0]["name"], "alpha-1")
+        self.assertTrue(payload[0]["live"])
+
+    def test_tail_prints_the_recent_turns(self):
+        _, out = self.run_cli("tail", "alpha-1")
+        self.assertIn("fix it", out)
+        self.assertIn("fixed", out)
+
+    def test_tail_of_an_unknown_session_fails(self):
+        code, _ = self.run_cli("tail", "ghost")
+        self.assertEqual(code, 1)
+
+    def test_deliver_hands_the_text_to_the_session(self):
+        code, out = self.run_cli("deliver", "alpha-1", "carry on")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.deliver.calls[-1]["text"], "carry on")
+        self.assertIn("%7", out)
+
+    def test_deliver_to_an_unknown_session_fails(self):
+        code, _ = self.run_cli("deliver", "ghost", "carry on")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.deliver.calls, [])
+
+    def test_a_refused_delivery_exits_non_zero(self):
+        from deliver import Delivery
+        self.deliver.result = Delivery(False, "none", "pane is busy")
+        code, _ = self.run_cli("deliver", "alpha-1", "carry on")
+        self.assertEqual(code, 1)
 
 
 class TestMaintenance(CliTestCase):

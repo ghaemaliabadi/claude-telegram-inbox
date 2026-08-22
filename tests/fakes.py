@@ -148,3 +148,48 @@ def callback_update(update_id, data, prompt_message_id, sender=ALLOWED):
             "message": {"message_id": prompt_message_id, "chat": {"id": CHAT}},
         },
     }
+
+
+class FakeSessions:
+    """Stands in for SessionIndex."""
+
+    def __init__(self, sessions=(), turns=()):
+        self.sessions = list(sessions)
+        self.turns = list(turns)
+
+    def live(self):
+        return [s for s in self.sessions if s.live]
+
+    def recent(self, limit=10):
+        return self.sessions[:limit]
+
+    def find(self, reference):
+        for s in self.sessions:
+            if reference and (s.session_id == reference or s.name == reference
+                              or s.session_id.startswith(reference)):
+                return s
+        return None
+
+    def latest(self, project=None):
+        if project:
+            for s in self.sessions:
+                if s.project == project and s.live:
+                    return s
+        live = self.live()
+        return live[0] if live else (self.sessions[0] if self.sessions else None)
+
+    def tail(self, session, count=5):
+        return self.turns[-count:]
+
+
+class FakeDeliver:
+    """Records deliver() calls and returns a scripted result."""
+
+    def __init__(self, result=None):
+        from deliver import Delivery
+        self.result = result or Delivery(True, "tmux", "typed into pane %7")
+        self.calls = []
+
+    def __call__(self, session, text, **kwargs):
+        self.calls.append({"session": session, "text": text, **kwargs})
+        return self.result

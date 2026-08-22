@@ -1,0 +1,229 @@
+"""Tests for the session commands the bot exposes in Telegram."""
+import logging
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+logging.disable(logging.CRITICAL)
+
+from fakes import (ALLOWED, FakeClock, FakeDeliver, FakeSessions,  # noqa: E402
+                   FakeTelegram, callback_update, text_update)
+from bot import InboxBot, build_continue_prompt  # noqa: E402
+from deliver import Delivery  # noqa: E402
+from sessions import Session, Turn  # noqa: E402
+from store import InboxMessage, Store  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+
+class BotSessionTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.workspace = self.tmp / "x"
+        (self.workspace / "Alpha").mkdir(parents=True)
+        (self.workspace / "Beta").mkdir(parents=True)
+        self.store = Store(self.tmp / "inbox", workspace_roots=[self.workspace])
+        self.store.set_config(allowed_user_ids=[ALLOWED], sticky_seconds=600)
+        self.api = FakeTelegram()
+        self.clock = FakeClock()
+        self.alpha = Session("aaaa-1111", "alpha-1", self.workspace / "Alpha",
+                             live=True, tmux_pane="%7", project="Alpha", updated_at=2000)
+        self.beta = Session("bbbb-2222", "beta-1", self.workspace / "Beta",
+                            live=False, project="Beta", updated_at=1000)
+        self.sessions = FakeSessions([self.alpha, self.beta])
+        self.deliver = FakeDeliver()
+        self.bot = InboxBot(self.store, self.api, now=self.clock,
+                            sessions=self.sessions, deliver=self.deliver)
+        self._uid = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def command(self, text):
+        self._uid += 1
+        self.api.push(text_update(self._uid, text, message_id=self._uid))
+        self.bot.poll_once()
+
+    def tap(self, data):
+        self._uid += 1
+        self.api.push(callback_update(self._uid, data, self.api.sent[-1]["message_id"]))
+        self.bot.poll_once()
+
+    def queue(self, project="Alpha", message_id=41, text="fix the header", media=()):
+        message = InboxMessage(message_id=message_id, chat_id=ALLOWED,
+                               date=datetime(2026, 8, 22, 10, 0, tzinfo=timezone.utc),
+                               text=text)
+        return self.store.save(project, message, media)
+
+
+class TestSessionsCommand(BotSessionTestCase):
+    def test_it_offers_a_button_per_session(self):
+        self.command("/sessions")
+        actions = [b["callback_data"]
+                   for row in self.api.sent[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("s:aaaa-1111", actions)
+        self.assertIn("s:bbbb-2222", actions)
+
+    def test_running_sessions_are_marked(self):
+        self.command("/sessions")
+        labels = [b["text"]
+                  for row in self.api.sent[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertTrue(any("●" in l and "alpha-1" in l for l in labels))
+        self.assertTrue(any("○" in l and "beta-1" in l for l in labels))
+
+    def test_with_no_sessions_at_all_it_says_so(self):
+        self.bot.sessions = FakeSessions([])
+        self.command("/sessions")
+        self.assertIsNone(self.api.sent[-1]["reply_markup"])
+
+
+class TestChoosingASession(BotSessionTestCase):
+    def test_tapping_stores_the_choice(self):
+        self.command("/sessions")
+        self.tap("s:bbbb-2222")
+        self.assertEqual(self.store.state["selected_session"], "bbbb-2222")
+
+    def test_tapping_also_selects_that_session_project(self):
+        self.command("/sessions")
+        self.tap("s:bbbb-2222")
+        self.assertEqual(self.store.state["sticky_project"], "Beta")
+
+    def test_tapping_confirms_which_session_is_active(self):
+        self.command("/sessions")
+        self.tap("s:aaaa-1111")
+        self.assertIn("alpha-1", self.api.edited[-1]["text"])
+
+    def test_an_unknown_session_is_reported_not_stored(self):
+        self.command("/sessions")
+        self.tap("s:nope")
+        self.assertIsNone(self.store.state["selected_session"])
+
+
+class TestSessionCommand(BotSessionTestCase):
+    def test_it_names_the_auto_detected_session(self):
+        self.command("/session")
+        self.assertIn("alpha-1", self.api.sent[-1]["text"])
+
+    def test_it_names_the_chosen_one_once_picked(self):
+        self.command("/sessions")
+        self.tap("s:bbbb-2222")
+        self.command("/session")
+        self.assertIn("beta-1", self.api.sent[-1]["text"])
+
+
+class TestLastCommand(BotSessionTestCase):
+    def test_it_prints_the_recent_turns(self):
+        self.sessions.turns = [Turn("user", "fix the header"),
+                               Turn("assistant", "done, it was a float")]
+        self.command("/last")
+        body = self.api.sent[-1]["text"]
+        self.assertIn("fix the header", body)
+        self.assertIn("done, it was a float", body)
+
+    def test_it_accepts_a_count(self):
+        self.sessions.turns = [Turn("user", f"m{i}") for i in range(9)]
+        self.command("/last 2")
+        body = self.api.sent[-1]["text"]
+        self.assertIn("m8", body)
+        self.assertNotIn("m3", body)
+
+    def test_an_empty_transcript_says_so(self):
+        self.sessions.turns = []
+        self.command("/last")
+        self.assertTrue(self.api.sent[-1]["text"])
+
+    def test_long_turns_are_trimmed(self):
+        self.sessions.turns = [Turn("assistant", "x" * 4000)]
+        self.command("/last")
+        self.assertLess(len(self.api.sent[-1]["text"]), 4096)
+
+
+class TestContinuePrompt(unittest.TestCase):
+    def message(self, message_id, text, media):
+        m = InboxMessage(message_id=message_id, chat_id=1,
+                         date=datetime(2026, 8, 22, tzinfo=timezone.utc), text=text)
+        m.path = Path(f"/inbox/pending/x--{message_id}.md")
+        m.media = media
+        return m
+
+    def test_every_queued_message_is_listed_with_its_id(self):
+        prompt = build_continue_prompt([self.message(41, "fix the header", [])])
+        self.assertIn("41", prompt)
+        self.assertIn("fix the header", prompt)
+
+    def test_attachment_paths_are_absolute_and_present(self):
+        prompt = build_continue_prompt([self.message(41, "look", ["a.jpg"])])
+        self.assertIn("/inbox/pending/x--41/a.jpg", prompt)
+
+    def test_the_extra_note_is_appended(self):
+        prompt = build_continue_prompt([], note="start with the mobile view")
+        self.assertIn("start with the mobile view", prompt)
+
+    def test_claude_is_told_to_close_the_messages_out(self):
+        prompt = build_continue_prompt([self.message(41, "x", [])])
+        self.assertIn("inbox done", prompt)
+
+    def test_an_empty_queue_still_produces_a_usable_prompt(self):
+        self.assertTrue(build_continue_prompt([], note="carry on").strip())
+
+
+class TestContinueCommand(BotSessionTestCase):
+    def test_it_delivers_to_the_detected_session(self):
+        self.queue()
+        self.command("/continue")
+        self.assertEqual(self.deliver.calls[-1]["session"].name, "alpha-1")
+
+    def test_the_delivered_text_carries_the_queued_work(self):
+        self.queue(text="fix the header")
+        self.command("/continue")
+        self.assertIn("fix the header", self.deliver.calls[-1]["text"])
+
+    def test_trailing_words_become_the_note(self):
+        self.queue()
+        self.command("/continue and start with mobile")
+        self.assertIn("and start with mobile", self.deliver.calls[-1]["text"])
+
+    def test_it_confirms_where_the_text_landed(self):
+        self.queue()
+        self.command("/continue")
+        self.assertIn("%7", self.api.sent[-1]["text"])
+
+    def test_queued_messages_stay_pending_for_claude_to_close(self):
+        self.queue()
+        self.command("/continue")
+        self.assertEqual(len(self.store.list_pending("Alpha")), 1)
+
+    def test_a_refusal_is_reported_and_nothing_is_claimed(self):
+        self.deliver.result = Delivery(False, "none", "pane is busy")
+        self.queue()
+        self.command("/continue")
+        self.assertIn("pane is busy", self.api.sent[-1]["text"])
+
+    def test_with_no_session_it_asks_which_one(self):
+        self.bot.sessions = FakeSessions([])
+        self.command("/continue")
+        self.assertIn("/sessions", self.api.sent[-1]["text"])
+
+    def test_headless_delivery_is_announced_and_started(self):
+        started = []
+        self.deliver.result = Delivery(True, "headless", "resuming aaaa-111 in a fork",
+                                       command=["claude"], cwd=Path("/tmp"))
+        self.bot.spawn_headless = lambda delivery, chat_id: started.append(delivery)
+        self.queue()
+        self.command("/continue")
+        self.assertEqual(len(started), 1)
+        self.assertIn("headless", self.api.sent[-1]["text"].lower())
+
+    def test_headless_can_be_disabled_from_config(self):
+        self.store.set_config(headless=False)
+        self.queue()
+        self.command("/continue")
+        self.assertFalse(self.deliver.calls[-1]["allow_headless"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,9 @@
     inbox done <id> --note "..."                archive it and reply
     inbox ask  <id> "question"                  ask something back
     inbox send <file...> [--caption "..."]      hand a file to the user
+    inbox sessions [--json]                     Claude Code sessions on this box
+    inbox tail <session> [-n 5]                 the tail of a conversation
+    inbox deliver <session> "text"              type a prompt into a session
     inbox fetch                                 one-shot poll (daemon down)
     inbox projects | status | link | doctor     housekeeping
 
@@ -25,7 +28,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import describe, icon_for  # noqa: E402
+from bot import build_continue_prompt, describe, icon_for  # noqa: E402
+from deliver import deliver as deliver_prompt  # noqa: E402
+from sessions import SessionIndex  # noqa: E402
 from store import HOLDING, Store  # noqa: E402
 from telegram_api import TelegramAPI  # noqa: E402
 
@@ -190,6 +195,56 @@ def cmd_send(store, api, args, cwd) -> int:
     return 0
 
 
+def cmd_sessions(store, api, args, cwd) -> int:
+    found = args.sessions.recent(limit=args.limit)
+    if args.json:
+        print(json.dumps([{
+            "id": s.session_id, "name": s.name, "cwd": str(s.cwd), "project": s.project,
+            "live": s.live, "status": s.status, "tmux_pane": s.tmux_pane,
+        } for s in found], ensure_ascii=False, indent=2))
+        return 0
+    if not found:
+        print("no sessions found")
+        return 0
+    for session in found:
+        mark = "running" if session.live else "closed "
+        pane = f"  {session.tmux_pane}" if session.tmux_pane else ""
+        print(f"{mark}  {session.short_id}  {session.name}  "
+              f"{session.project or session.cwd or '(unknown dir)'}{pane}")
+    return 0
+
+
+def cmd_tail(store, api, args, cwd) -> int:
+    session = args.sessions.find(args.session)
+    if not session:
+        return _fail(f"no session matching '{args.session}'")
+    turns = args.sessions.tail(session, args.n)
+    if not turns:
+        print(f"{session.name}: nothing recorded yet")
+        return 0
+    print(f"# {session.name}  {session.project or session.cwd or '(unknown dir)'}")
+    for turn in turns:
+        stamp = turn.at.strftime("%H:%M") if turn.at else "     "
+        who = "user     " if turn.role == "user" else "assistant"
+        print(f"\n{who} {stamp}\n  " + " ".join(turn.text.split())[:600])
+    return 0
+
+
+def cmd_deliver(store, api, args, cwd) -> int:
+    session = args.sessions.find(args.session)
+    if not session:
+        return _fail(f"no session matching '{args.session}'")
+    result = args.deliver(session, args.text,
+                          allow_headless=bool(store.config.get("headless", True)))
+    if not result.ok:
+        return _fail(result.detail)
+    if result.method == "headless":
+        print(f"headless: {' '.join(result.command[:6])} … (in {result.cwd})")
+        return 0
+    print(f"delivered to {session.name} — {result.detail}")
+    return 0
+
+
 def cmd_fetch(store, api, args, cwd) -> int:
     if not api:
         return _fail(f"no bot token ({TOKEN_ENV})")
@@ -261,6 +316,7 @@ def cmd_doctor(store, api, args, cwd) -> int:
 COMMANDS = {
     "list": cmd_list, "show": cmd_show, "done": cmd_done, "ask": cmd_ask,
     "send": cmd_send, "fetch": cmd_fetch, "projects": cmd_projects,
+    "sessions": cmd_sessions, "tail": cmd_tail, "deliver": cmd_deliver,
     "status": cmd_status, "link": cmd_link, "doctor": cmd_doctor,
 }
 
@@ -294,6 +350,18 @@ def build_parser() -> argparse.ArgumentParser:
                       help="send as a compressed photo instead of a full-quality document")
     send.add_argument("--chat", type=int, help="override the destination chat id")
 
+    listing_sessions = subparsers.add_parser("sessions", help="Claude Code sessions on this box")
+    listing_sessions.add_argument("--json", action="store_true")
+    listing_sessions.add_argument("--limit", type=int, default=12)
+
+    tail = subparsers.add_parser("tail", help="print the tail of a session")
+    tail.add_argument("session", help="session id, id prefix, or name")
+    tail.add_argument("-n", type=int, default=5)
+
+    delivery = subparsers.add_parser("deliver", help="type a prompt into a session")
+    delivery.add_argument("session")
+    delivery.add_argument("text")
+
     fetch = subparsers.add_parser("fetch", help="poll once, for when the poller is stopped")
     fetch.add_argument("--timeout", type=int, default=0)
     fetch.add_argument("--force", action="store_true")
@@ -308,11 +376,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv=None, store=None, api=None, cwd=None) -> int:
+def main(argv=None, store=None, api=None, cwd=None, sessions=None, deliver=None) -> int:
     args = build_parser().parse_args(argv if argv is not None else sys.argv[1:])
     store = store or Store()
     api = api if api is not None else _build_api()
     cwd = Path(cwd or os.getcwd())
+    args.sessions = sessions if sessions is not None else SessionIndex(store)
+    args.deliver = deliver if deliver is not None else deliver_prompt
     return COMMANDS[args.command](store, api, args, cwd)
 
 
