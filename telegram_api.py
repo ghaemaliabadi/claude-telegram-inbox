@@ -5,17 +5,65 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import os
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 
 LOG = logging.getLogger("telegram-inbox.api")
-API_ROOT = "https://api.telegram.org"
+
+CLOUD_ROOT = "https://api.telegram.org"
+_ENV_FILE = Path.home() / ".claude" / "telegram-inbox" / ".env"
+
+
+def _setting(name: str, default: str) -> str:
+    """Environment first, then the inbox .env file.
+
+    The poller gets its environment from systemd, but `inbox send` and the rest
+    of the CLI are ordinary shell processes with no such luck. Reading the same
+    file both ways keeps them on the same server — otherwise the service talks
+    to the local one while the CLI quietly keeps calling the cloud, which stops
+    working the moment the bot is logged out of it.
+    """
+    value = os.environ.get(name)
+    if value:
+        return value.strip()
+    try:
+        for line in _ENV_FILE.read_text(encoding="utf-8").splitlines():
+            key, _, raw = line.partition("=")
+            if key.strip() == name:
+                return raw.strip().strip('"').strip("'") or default
+    except OSError:
+        pass
+    return default
+
+
+# A self-hosted Bot API server lifts the limits below. Point this at it — e.g.
+# TELEGRAM_API_ROOT=http://127.0.0.1:8081 — and everything else adapts.
+API_ROOT = _setting("TELEGRAM_API_ROOT", CLOUD_ROOT).rstrip("/")
+
+# `--local` mode: the server runs on this machine and hands back absolute paths
+# to files on its own disk instead of URLs, so nothing has to be fetched at all.
+LOCAL_MODE = API_ROOT != CLOUD_ROOT
+
+# Only files under the server's own working directory can be handed to it by
+# path; it cannot see the rest of this machine's filesystem.
+SERVER_DIR = Path(_setting("TELEGRAM_API_SERVER_DIR", str(Path.home() / ".claude" / "telegram-bot-api")))
 
 # What the Bot API will hand back to us on download, and accept on upload.
-DOWNLOAD_LIMIT = 20 * 1024 * 1024
-UPLOAD_LIMIT = 50 * 1024 * 1024
+# The cloud server caps downloads at 20 MB and uploads at 50 MB; a local server
+# raises both to 2000 MB, which is the whole reason for running one.
+DOWNLOAD_LIMIT = (2000 if LOCAL_MODE else 20) * 1024 * 1024
+UPLOAD_LIMIT = (2000 if LOCAL_MODE else 50) * 1024 * 1024
+
+
+def _inside(path: Path, directory: Path) -> bool:
+    try:
+        path.resolve().relative_to(directory.resolve())
+    except (ValueError, OSError):
+        return False
+    return True
 
 
 class TelegramError(RuntimeError):
@@ -94,9 +142,21 @@ class TelegramAPI:
         return self._read(request, method, timeout)
 
     def _upload(self, method: str, fields: dict, file_field: str, path: Path, timeout: int):
+        size = path.stat().st_size
+        if size > UPLOAD_LIMIT:
+            raise TelegramError(method, None, f"{path.name} is larger than {UPLOAD_LIMIT // (1024 * 1024)} MB")
+
+        # A local server reads the file off the disk itself when handed a
+        # `file://` URI, so a big upload never passes through this process —
+        # but only for files it can actually reach. Everything outside its
+        # working directory still goes over multipart, which in local mode is
+        # good for 2000 MB anyway.
+        if LOCAL_MODE and _inside(path, SERVER_DIR):
+            payload = dict(fields)
+            payload[file_field] = path.resolve().as_uri()
+            return self._call(method, payload, timeout=timeout)
+
         blob = path.read_bytes()
-        if len(blob) > UPLOAD_LIMIT:
-            raise TelegramError(method, None, f"{path.name} is larger than 50 MB")
         body, content_type = encode_multipart(fields, file_field, path.name, blob)
         request = urllib.request.Request(
             self._url(method), data=body, headers={"Content-Type": content_type}
@@ -181,7 +241,16 @@ class TelegramAPI:
     def get_file(self, file_id: str) -> dict:
         return self._call("getFile", {"file_id": file_id})
 
-    def download(self, file_path: str, timeout: int = 120) -> bytes:
+    def download(self, file_path: str, timeout: int = 120) -> bytes | Path:
+        """The bytes of a file, or a path to it when there is nothing to fetch.
+
+        A local server has already written the file to its own disk and returns
+        an absolute path; reading it here would mean holding a whole video in
+        memory to write it straight back out. The caller moves the file instead.
+        """
+        if LOCAL_MODE and file_path.startswith("/"):
+            return Path(file_path)
+
         url = f"{self.root}/file/bot{self.token}/{file_path}"
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return response.read(DOWNLOAD_LIMIT + 1)

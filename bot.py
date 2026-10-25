@@ -24,6 +24,8 @@ from datetime import datetime, timezone
 from deliver import deliver as deliver_prompt, run_headless
 from sessions import SessionIndex
 from store import HOLDING, InboxMessage, Store, safe_filename
+from pathlib import Path
+
 from telegram_api import DOWNLOAD_LIMIT, TelegramError
 
 LOG = logging.getLogger("telegram-inbox.bot")
@@ -327,8 +329,12 @@ class InboxBot:
                    reply_to_message_id=message_id)
 
     def _collect_media(self, parts: list[dict]):
-        """Download everything attached; report what was seen, saved and lost."""
-        media: list[tuple[str, bytes]] = []
+        """Download everything attached; report what was seen, saved and lost.
+
+        An item is either the bytes of a small file or a path to one a local
+        Bot API server already wrote — a gigabyte video never enters memory.
+        """
+        media: list[tuple[str, bytes | Path]] = []
         errors: list[str] = []
         counters: dict[str, int] = {}
         kinds: dict[str, int] = {}
@@ -347,7 +353,8 @@ class InboxBot:
                 if preferred:
                     names.append(name)
                 if size and size > DOWNLOAD_LIMIT:
-                    errors.append(f"{name}: بزرگ‌تر از ۲۰ مگابایت، دانلود نشد")
+                    cap = DOWNLOAD_LIMIT // (1024 * 1024)
+                    errors.append(f"{name}: بزرگ‌تر از {cap} مگابایت، دانلود نشد")
                     continue
                 blob = self._download(file_id)
                 if blob is None:
@@ -369,7 +376,7 @@ class InboxBot:
                 return candidate
         return f"{name}-{len(used)}"
 
-    def _download(self, file_id: str) -> bytes | None:
+    def _download(self, file_id: str) -> bytes | Path | None:
         try:
             info = self.api.get_file(file_id)
             return self.api.download(info["file_path"])

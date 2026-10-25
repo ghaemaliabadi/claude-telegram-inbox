@@ -269,7 +269,7 @@ class Store:
         self,
         project: str,
         message: InboxMessage,
-        media: Iterable[tuple[str, bytes]] = (),
+        media: Iterable[tuple[str, bytes | Path]] = (),
     ) -> Path:
         self._ensure_dirs(project)
         message.project = project
@@ -281,8 +281,19 @@ class Store:
             shutil.rmtree(staging, ignore_errors=True)
             staging.mkdir(parents=True)
             names = []
-            for name, blob in media:
-                (staging / name).write_bytes(blob)
+            for name, payload in media:
+                target = staging / name
+                if isinstance(payload, Path):
+                    # A local Bot API server already has the file on disk and
+                    # expects us to take it away; moving keeps one copy instead
+                    # of three (its disk, our memory, our disk) and keeps its
+                    # working directory from growing without bound.
+                    try:
+                        os.replace(payload, target)
+                    except OSError:
+                        shutil.move(str(payload), target)
+                else:
+                    target.write_bytes(payload)
                 names.append(name)
             final = path.with_suffix("")
             shutil.rmtree(final, ignore_errors=True)
