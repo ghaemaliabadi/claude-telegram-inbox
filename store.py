@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,10 @@ DEFAULT_ROOT = Path.home() / ".claude" / "telegram-inbox"
 DEFAULT_WORKSPACE_ROOTS = ["/workspace"]
 DEFAULT_STICKY_SECONDS = 600
 LINK_NAME = "userMessages"
+
+# The poller, the live monitor and the mini app's web server all touch
+# state.json from their own threads; read-modify-write must not interleave.
+_LOCK = threading.RLock()
 
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n?", re.DOTALL)
 _UNSAFE = re.compile(r"[^\w .()\[\]-]+", re.UNICODE)
@@ -157,6 +162,10 @@ class Store:
         return defaults
 
     def set_config(self, **changes) -> dict:
+        with _LOCK:
+            return self._set_config(**changes)
+
+    def _set_config(self, **changes) -> dict:
         merged = self.config
         merged.update(changes)
         _atomic_write_json(self.config_path, merged)
@@ -315,8 +324,34 @@ class Store:
             folder = self.pending_dir(name)
             if folder.is_dir():
                 found.extend(_parse(p) for p in folder.glob("*.md"))
-        found.sort(key=lambda m: (m.date, m.message_id))
+        # Pinned-to-the-top items first (higher priority wins), then oldest first.
+        found.sort(key=lambda m: (-int(m.meta.get("priority") or 0), m.date, m.message_id))
         return found
+
+    def find_pending(self, message_id: int, project: str | None = None) -> InboxMessage | None:
+        for message in self.list_pending(project):
+            if message.message_id == int(message_id):
+                return message
+        return None
+
+    def update_meta(self, path: Path | str, **changes) -> InboxMessage:
+        """Rewrite a message's header in place (priority, schedule, …)."""
+        with _LOCK:
+            message = _parse(Path(path))
+            for key, value in changes.items():
+                if value is None:
+                    message.meta.pop(key, None)
+                else:
+                    message.meta[key] = value
+            _atomic_write_text(Path(path), _render(message))
+            return _parse(Path(path))
+
+    def move_pending(self, path: Path | str, project: str) -> Path:
+        """Send a queued message to another project's queue, photos and all."""
+        self._ensure_dirs(project)
+        target = self._relocate(Path(path), self.pending_dir(project), {"project": project})
+        self.ensure_project_link(project)
+        return target
 
     def list_done(self, project: str | None = None, limit: int = 20) -> list[InboxMessage]:
         names = [project] if project else sorted(self.projects()) + [HOLDING]
@@ -418,6 +453,16 @@ class Store:
         return defaults
 
     def set_state(self, **changes) -> dict:
+        with _LOCK:
+            return self._set_state(**changes)
+
+    def update_state(self, key: str, change) -> dict:
+        """Apply `change(value) -> value` to one state key, atomically."""
+        with _LOCK:
+            current = self.state.get(key)
+            return self._set_state(**{key: change(current)})
+
+    def _set_state(self, **changes) -> dict:
         merged = self.state
         merged.update(changes)
         _atomic_write_json(self.state_path, merged)

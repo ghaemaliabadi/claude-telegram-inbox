@@ -138,7 +138,10 @@ class TestStickyWindow(BotTestCase):
         self.send_text("دوم")
         self.bot.poll_once()
         self.assertNotIn("کدام پروژه", self.api.sent[-1]["text"])
-        self.assertIsNone(self.api.sent[-1]["reply_markup"])
+        # the receipt has its own buttons (send now / move / delete), but no project picker
+        buttons = [b["callback_data"] for row in self.api.sent[-1]["reply_markup"]["inline_keyboard"]
+                   for b in row]
+        self.assertFalse(any(b.startswith("p:") for b in buttons))
 
     def test_a_message_inside_the_window_lands_in_the_sticky_project(self):
         self.arm()

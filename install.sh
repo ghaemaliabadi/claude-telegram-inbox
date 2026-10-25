@@ -42,7 +42,10 @@ if [ -z "${TELEGRAM_INBOX_BOT_TOKEN:-}" ]; then
   exit 1
 fi
 umask 077
-printf 'TELEGRAM_INBOX_BOT_TOKEN=%s\n' "$TELEGRAM_INBOX_BOT_TOKEN" > "$ENV_FILE"
+# keep every other setting already in the file (TELEGRAM_API_ROOT, …)
+{ grep -v '^TELEGRAM_INBOX_BOT_TOKEN=' "$ENV_FILE" 2>/dev/null || true
+  printf 'TELEGRAM_INBOX_BOT_TOKEN=%s\n' "$TELEGRAM_INBOX_BOT_TOKEN"; } > "$ENV_FILE.tmp"
+mv "$ENV_FILE.tmp" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 umask 022
 echo "token stored in $ENV_FILE (0600)"
@@ -90,6 +93,27 @@ exec python3 "$TOOL_DIR/inbox.py" "\$@"
 WRAPEOF
 chmod +x "$BIN"
 echo "installed $BIN"
+
+# --- claude-inbox: Claude Code with the inbox channel ----------------------------
+ln -sf "$TOOL_DIR/bin/claude-inbox" "$(dirname "$BIN")/claude-inbox"
+echo "installed $(dirname "$BIN")/claude-inbox (start sessions with it to get channel delivery)"
+
+# --- cloudflared, for the mini app's HTTPS address --------------------------------
+# Skipped when config.json sets webapp.public_url (a reverse proxy you run).
+CLOUDFLARED="$DATA_DIR/bin/cloudflared"
+if [ ! -x "$CLOUDFLARED" ]; then
+  mkdir -p "$DATA_DIR/bin"
+  case "$(uname -m)" in
+    x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) ARCH="" ;;
+  esac
+  if [ -n "$ARCH" ] && curl -fsSL -o "$CLOUDFLARED.tmp" \
+      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$ARCH"; then
+    chmod +x "$CLOUDFLARED.tmp" && mv "$CLOUDFLARED.tmp" "$CLOUDFLARED"
+    echo "installed cloudflared for the mini app tunnel"
+  else
+    echo "could not fetch cloudflared; set webapp.public_url in config.json instead" >&2
+  fi
+fi
 
 # --- the poller ----------------------------------------------------------------
 cat > "$UNIT" <<UNITEOF

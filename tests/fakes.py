@@ -35,7 +35,8 @@ class FakeTelegram:
         return [u for u in self.updates if u["update_id"] >= offset]
 
     # --- outbound ----------------------------------------------------------
-    def send_message(self, chat_id, text, reply_to_message_id=None, reply_markup=None):
+    def send_message(self, chat_id, text, reply_to_message_id=None, reply_markup=None,
+                     **extra):
         self._outgoing_id += 1
         record = {
             "message_id": self._outgoing_id,
@@ -43,24 +44,42 @@ class FakeTelegram:
             "text": text,
             "reply_to_message_id": reply_to_message_id,
             "reply_markup": reply_markup,
+            **extra,
         }
         self.sent.append(record)
         return record
 
-    def edit_message_text(self, chat_id, message_id, text, reply_markup=None):
+    def edit_message_text(self, chat_id, message_id, text, reply_markup=None, **extra):
         self.edited.append(
             {"chat_id": chat_id, "message_id": message_id, "text": text,
-             "reply_markup": reply_markup}
+             "reply_markup": reply_markup, **extra}
         )
         return {"message_id": message_id}
 
-    def answer_callback_query(self, callback_query_id, text=""):
-        self.answers.append({"id": callback_query_id, "text": text})
+    def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        self.edited.append({"chat_id": chat_id, "message_id": message_id,
+                            "reply_markup": reply_markup})
+        return {"message_id": message_id}
+
+    def answer_callback_query(self, callback_query_id, text="", show_alert=False):
+        self.answers.append({"id": callback_query_id, "text": text, "alert": show_alert})
+
+    def send_message_draft(self, chat_id, draft_id, text, **extra):
+        self.drafts = getattr(self, "drafts", [])
+        self.drafts.append({"chat_id": chat_id, "draft_id": draft_id, "text": text})
+        return True
+
+    def pin_chat_message(self, chat_id, message_id):
+        return True
+
+    def create_forum_topic(self, chat_id, name, icon_color=None):
+        self._outgoing_id += 1
+        return {"message_thread_id": self._outgoing_id, "name": name}
 
     def set_message_reaction(self, chat_id, message_id, emoji):
         self.reactions.append({"chat_id": chat_id, "message_id": message_id, "emoji": emoji})
 
-    def send_document(self, chat_id, path, caption=""):
+    def send_document(self, chat_id, path, caption="", **extra):
         record = {"chat_id": chat_id, "path": str(path), "caption": caption, "kind": "document"}
         self.uploads.append(record)
         return record

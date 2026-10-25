@@ -72,11 +72,13 @@ class TestSessionsCommand(BotSessionTestCase):
         self.command("/sessions")
         labels = [b["text"]
                   for row in self.api.sent[-1]["reply_markup"]["inline_keyboard"] for b in row]
-        self.assertTrue(any("●" in l and "alpha-1" in l for l in labels))
-        self.assertTrue(any("○" in l and "beta-1" in l for l in labels))
+        # live sessions carry a status colour, closed ones the black dot
+        self.assertTrue(any("alpha-1" in l and "⚫️" not in l for l in labels))
+        self.assertTrue(any("⚫️" in l and "beta-1" in l for l in labels))
 
     def test_with_no_sessions_at_all_it_says_so(self):
-        self.bot.sessions = FakeSessions([])
+        self.bot.sessions = self.bot.hub.sessions = FakeSessions([])
+        self.bot.hub.invalidate()
         self.command("/sessions")
         self.assertIsNone(self.api.sent[-1]["reply_markup"])
 
@@ -95,7 +97,9 @@ class TestChoosingASession(BotSessionTestCase):
     def test_tapping_confirms_which_session_is_active(self):
         self.command("/sessions")
         self.tap("s:aaaa-1111")
-        self.assertIn("alpha-1", self.api.edited[-1]["text"])
+        # the choice is confirmed with the session's card and its buttons
+        self.assertIn("alpha-1", self.api.sent[-1]["text"])
+        self.assertTrue(self.api.sent[-1]["reply_markup"]["inline_keyboard"])
 
     def test_an_unknown_session_is_reported_not_stored(self):
         self.command("/sessions")
@@ -277,7 +281,8 @@ class TestContinueCommand(BotSessionTestCase):
     def test_it_confirms_where_the_text_landed(self):
         self.queue()
         self.command("/continue")
-        self.assertIn("%7", self.api.sent[-1]["text"])
+        self.assertIn("alpha-1", self.api.sent[-1]["text"])
+        self.assertIn("ترمینال", self.api.sent[-1]["text"])
 
     def test_queued_messages_stay_pending_for_claude_to_close(self):
         self.queue()
@@ -297,11 +302,26 @@ class TestContinueCommand(BotSessionTestCase):
         self.command("/continue")
         self.assertIn("دیالوگ", self.api.sent[-1]["text"])
 
-    def test_a_busy_pane_tells_the_user_how_to_override(self):
+    def test_a_draft_that_would_not_stash_points_to_the_channel(self):
         self.deliver.result = Delivery(False, "none", "pane is busy", reason="busy")
         self.queue()
         self.command("/continue")
+        self.assertIn("کانال", self.api.sent[-1]["text"])
+
+    def test_a_second_continue_does_not_resend_the_same_items(self):
+        self.queue()
+        self.command("/continue")
+        self.assertEqual(len(self.deliver.calls), 1)
+        self.command("/continue")
+        self.assertEqual(len(self.deliver.calls), 1)
         self.assertIn("/continue!", self.api.sent[-1]["text"])
+
+    def test_the_bang_form_resends_what_was_already_delivered(self):
+        self.queue()
+        self.command("/continue")
+        self.command("/continue!")
+        self.assertEqual(len(self.deliver.calls), 2)
+        self.assertIn("fix the header", self.deliver.calls[-1]["text"])
 
     def test_the_bang_form_forces_delivery(self):
         self.queue()

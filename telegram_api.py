@@ -67,11 +67,19 @@ def _inside(path: Path, directory: Path) -> bool:
 
 
 class TelegramError(RuntimeError):
-    def __init__(self, method: str, code: int | None, description: str):
+    def __init__(self, method: str, code: int | None, description: str,
+                 retry_after: int | None = None):
         super().__init__(f"{method} failed ({code}): {description}")
         self.method = method
         self.code = code
         self.description = description
+        # set on HTTP 429: how long Telegram wants us to back off
+        self.retry_after = retry_after
+
+    @property
+    def not_modified(self) -> bool:
+        """An edit that changed nothing — harmless, and common for live views."""
+        return "message is not modified" in (self.description or "")
 
 
 def encode_multipart(fields: dict, file_field: str, filename: str, blob: bytes):
@@ -124,22 +132,31 @@ class TelegramAPI:
                 parsed = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
+            retry_after = None
             try:
-                description = json.loads(detail).get("description", detail)
+                body = json.loads(detail)
+                description = body.get("description", detail)
+                retry_after = (body.get("parameters") or {}).get("retry_after")
             except json.JSONDecodeError:
                 description = detail
-            raise TelegramError(method, exc.code, description) from exc
+            raise TelegramError(method, exc.code, description, retry_after) from exc
         if not parsed.get("ok"):
-            raise TelegramError(method, parsed.get("error_code"), parsed.get("description", ""))
+            raise TelegramError(method, parsed.get("error_code"), parsed.get("description", ""),
+                                (parsed.get("parameters") or {}).get("retry_after"))
         return parsed["result"]
 
     def _call(self, method: str, payload: dict | None = None, timeout: int = 30):
+        payload = {k: v for k, v in (payload or {}).items() if v is not None}
         request = urllib.request.Request(
             self._url(method),
-            data=json.dumps(payload or {}).encode("utf-8"),
+            data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         return self._read(request, method, timeout)
+
+    def call(self, method: str, **payload):
+        """Any Bot API method by name, for the ones without a wrapper."""
+        return self._call(method, payload)
 
     def _upload(self, method: str, fields: dict, file_field: str, path: Path, timeout: int):
         size = path.stat().st_size
@@ -182,8 +199,13 @@ class TelegramAPI:
         return self._call("deleteWebhook", {"drop_pending_updates": False})
 
     # ------------------------------------------------------------- outbound
-    def send_message(self, chat_id, text, reply_to_message_id=None, reply_markup=None):
-        payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    def send_message(self, chat_id, text, reply_to_message_id=None, reply_markup=None,
+                     parse_mode=None, message_thread_id=None, effect_id=None,
+                     disable_notification=None):
+        payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True,
+                   "parse_mode": parse_mode, "message_thread_id": message_thread_id,
+                   "message_effect_id": effect_id,
+                   "disable_notification": disable_notification}
         if reply_to_message_id:
             payload["reply_to_message_id"] = reply_to_message_id
             payload["allow_sending_without_reply"] = True
@@ -191,15 +213,56 @@ class TelegramAPI:
             payload["reply_markup"] = reply_markup
         return self._call("sendMessage", payload)
 
-    def edit_message_text(self, chat_id, message_id, text, reply_markup=None):
-        payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
+    def edit_message_text(self, chat_id, message_id, text, reply_markup=None, parse_mode=None):
+        payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
+                   "parse_mode": parse_mode, "disable_web_page_preview": True}
         if reply_markup:
             payload["reply_markup"] = reply_markup
         return self._call("editMessageText", payload)
 
-    def answer_callback_query(self, callback_query_id, text=""):
+    def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        return self._call("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id,
+            "reply_markup": reply_markup or {"inline_keyboard": []}})
+
+    def delete_message(self, chat_id, message_id):
+        return self._call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+
+    def pin_chat_message(self, chat_id, message_id):
+        return self._call("pinChatMessage", {"chat_id": chat_id, "message_id": message_id,
+                                             "disable_notification": True})
+
+    def unpin_chat_message(self, chat_id, message_id):
+        return self._call("unpinChatMessage", {"chat_id": chat_id, "message_id": message_id})
+
+    def send_message_draft(self, chat_id, draft_id: int, text: str, parse_mode=None,
+                           message_thread_id=None):
+        """Stream a partial message (Bot API 9.3+): the client animates it in
+        place until the real message is sent."""
+        return self._call("sendMessageDraft", {
+            "chat_id": chat_id, "draft_id": draft_id, "text": text,
+            "parse_mode": parse_mode, "message_thread_id": message_thread_id})
+
+    def send_chat_action(self, chat_id, action="typing", message_thread_id=None):
+        return self._call("sendChatAction", {"chat_id": chat_id, "action": action,
+                                             "message_thread_id": message_thread_id})
+
+    def create_forum_topic(self, chat_id, name: str, icon_color: int | None = None):
+        return self._call("createForumTopic", {"chat_id": chat_id, "name": name[:128],
+                                               "icon_color": icon_color})
+
+    def edit_forum_topic(self, chat_id, message_thread_id, name: str):
+        return self._call("editForumTopic", {"chat_id": chat_id, "name": name[:128],
+                                             "message_thread_id": message_thread_id})
+
+    def set_chat_menu_button(self, chat_id=None, menu_button=None):
+        return self._call("setChatMenuButton", {"chat_id": chat_id,
+                                                "menu_button": menu_button})
+
+    def answer_callback_query(self, callback_query_id, text="", show_alert=False):
         return self._call(
-            "answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text}
+            "answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text,
+                                    "show_alert": show_alert or None}
         )
 
     def set_message_reaction(self, chat_id, message_id, emoji):
@@ -216,12 +279,15 @@ class TelegramAPI:
         return self._call("setMyCommands", {"commands": commands})
 
     # ------------------------------------------------------- sending files
-    def send_document(self, chat_id, path, caption: str = "", timeout: int = 180):
+    def send_document(self, chat_id, path, caption: str = "", timeout: int = 180,
+                      message_thread_id=None, reply_to_message_id=None, parse_mode=None):
         """Upload a file as-is. Telegram never re-encodes a document, so
         screenshots and charts stay readable at full resolution."""
         return self._upload(
             "sendDocument",
-            {"chat_id": chat_id, "caption": caption or None},
+            {"chat_id": chat_id, "caption": caption or None,
+             "message_thread_id": message_thread_id, "parse_mode": parse_mode,
+             "reply_to_message_id": reply_to_message_id},
             "document",
             Path(path),
             timeout,

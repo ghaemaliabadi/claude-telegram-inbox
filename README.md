@@ -91,21 +91,102 @@ session a prompt with each message and the absolute path of every attachment,
 ending with an instruction to `inbox done` each one. The queue is left alone —
 Claude closes the messages out itself, so you still get the ✅ per message.
 
-How it arrives:
+How it arrives — the first route that applies wins:
 
+- **the session has the inbox channel** (started with `claude-inbox`, see below) →
+  the prompt is pushed in as a channel event by `channel_server.py`, a tiny MCP
+  server. Nothing is typed: whatever draft you left in the input box stays
+  exactly where it was, and it works mid-task and with a dialog open.
 - **the session is open in tmux** → the text is typed into its pane with
-  `send-keys`, exactly as if you'd typed it. You watch it land when you get back
-  to your terminal, and Claude Code queues it if it's mid-task.
+  `send-keys`. If you left a draft in the box it is first parked with Claude
+  Code's own prompt stash (Ctrl+S) and comes back by itself after the send, so
+  only the queue is ever submitted.
 - **anything else** — closed, or running outside tmux where there's no terminal
   to type into → `claude -p --resume <id> --fork-session` continues it in the
   background and the answer comes back to Telegram. `--fork-session` is
   deliberate: a fresh session id can never race a live one over the same
-  transcript. The bot tells you which of those three it was, rather than just
-  saying "not open".
+  transcript.
 
-Both are public interfaces — tmux and the Claude CLI. There *is* a private
-socket that Claude sessions use to message each other, and this deliberately
-doesn't touch it: undocumented wire formats break silently on upgrades.
+Every item handed over is stamped `delivered_at`, so a second `/continue` only
+sends what is new; `/continue!` sends the whole queue again.
+
+### The inbox channel: `claude-inbox`
+
+```bash
+claude-inbox                   # instead of `claude`
+claude-inbox --resume <id>     # any claude flag works
+```
+
+It is `claude --dangerously-load-development-channels server:inbox` with the
+channel server attached through `--mcp-config` — nothing is added to sessions
+started the normal way. Claude Code asks once whether you mean to load a
+development channel; inside tmux the launcher answers that one prompt and
+nothing else. A session already running without it can be switched over from
+the bot or the panel ("🔌 turn the channel on"): when it is idle it is exited
+with `/exit` and resumed in the same pane under the same id.
+
+To have sessions come back with the channel after a reboot, point
+`tmux-restore` at it: `TMUX_RESTORE_RESUME_CMD="claude-inbox --resume"`.
+
+### Before you turn this on
+
+Queueing is inert; `/continue` is not. It can start work in a session running
+with whatever permissions you gave it, triggered from your phone. That's the
+point of it, and the allowlist means only you can pull the trigger — but it is
+a real step up from "a bot that writes files".
+
+Three things keep it honest: headless runs are announced in Telegram before
+they start and logged with their full prompt, `"headless": false` in
+`config.json` disables them entirely, and delivery refuses outright if the
+session's working directory has moved or was never recorded.
+
+The tmux route still reads rendered text to decide whether the box is an
+empty prompt, a draft, or something else (a dialog). Placeholder and suggestion
+text is drawn dim and is ignored, so an empty prompt is recognised as empty.
+`/continue!` types even when the pane does not look like a prompt.
+
+## Live: dashboards, done cards, questions
+
+A monitor thread follows every session you are *watching* — any session you
+handed work to, or toggled with 👁 / `/watch` (or all of them, from the panel's
+settings):
+
+- **dashboard** — one message per turn, edited in place every few seconds (edits
+  never ping): state, timer, todo list, the last tools with ✓/✗, what Claude last
+  said in an expandable quote, and buttons to stop, screenshot or open the panel;
+- **done card** — when the turn ends, Claude's answer is streamed in as a draft
+  bubble (`sendMessageDraft`), then a card that does ping, with a 🎉 effect:
+  duration, files changed, git diffstat and unpushed commits, the answer, and
+  buttons for diff, commit & push, terminal and history;
+- **questions** — an `AskUserQuestion` arrives with one button per option, and
+  tapping one answers it in the session;
+- **autopilot** — per project: whenever its session goes idle, the next queued
+  item is handed over on its own;
+- **scheduled** — `/later 21:30 run the report` or `/later 2h …`.
+
+Reply to any dashboard or card and the reply goes straight to that session. With
+threaded mode on (@BotFather → Bot Settings → Threaded Mode) every session gets
+its own topic, and writing in a topic talks to that session.
+
+Voice notes are transcribed on arrival (Groq Whisper, through the skill's
+`transcribe.sh`), and the text is added to the queued message.
+
+## The panel (Telegram Mini App)
+
+The ☰ button next to the text box opens a full panel: every session with live
+status, and for each one its activity (todos, tools, Claude's words), the
+conversation, a **live terminal** with a key pad (Esc, arrows, Enter, Tab,
+digits, ^C) for answering dialogs from the phone, the git diff with commit &
+push, and a composer. Plus the queue (send now, pin to the top, move, delete,
+add), projects (new session, make it the bot's destination), scheduled sends
+and the live settings.
+
+It is served by the poller itself on `127.0.0.1:8790` (`webapp.port`) and
+authenticated with Telegram's signed `initData` against the same allowlist.
+Telegram only opens mini apps over HTTPS, so a Cloudflare quick tunnel is
+started and the menu button is repointed whenever its address changes. For a
+stable address, put the port behind your own reverse proxy and set
+`"webapp": {"public_url": "https://inbox.example.com"}`.
 
 Same three things from the terminal, if you'd rather:
 
@@ -186,10 +267,17 @@ Tell Claude to use it whenever it makes something you'd want to look at.
 | `/status` | how many are queued |
 | `/queue` | list the queue — each item is replied to, so tapping it jumps there |
 | `/clear` | archive the whole queue, after a confirmation |
-| `/sessions`, `/session` | choose a Claude session |
+| `/panel` | open the mini app |
+| `/sessions` | every session with live status; tap one for its card |
+| `/session` | the selected session's card — every action as a button |
+| `/new [project]` | a fresh session in tmux, with the channel |
 | `/last [n]` | recent messages from it |
-| `/continue [note]` | hand it the queue |
-| `/continue! [note]` | same, but type even if the box looks occupied |
+| `/continue [note]` | hand it what is new in the queue |
+| `/continue! [note]` | hand it the whole queue again, typing even into an unclear pane |
+| `/stop`, `/shot`, `/diff` | Esc, a terminal screenshot, the diff as a file |
+| `/model`, `/compact` | switch model, compact the context |
+| `/watch`, `/autopilot` | live dashboard on/off, autopilot on/off |
+| `/later <time> <text>` | send it later (`21:30` or `45m`/`2h`) |
 | `/help` | all of the above |
 
 The bot speaks Persian. Everything on the terminal side is English. To change
@@ -203,13 +291,20 @@ that, translate `HELP`, `KIND_LABELS` and the f-strings in `bot.py`.
 | `telegram_api.py` | the Bot API in ~190 lines, standard library only |
 | `bot.py` | allowlist, project routing, album merging, receipts, commands |
 | `sessions.py` | read-only view of Claude Code's sessions and transcripts |
-| `deliver.py` | typing a prompt into a session, via tmux or `--resume` |
+| `deliver.py` | handing a prompt to a session: channel, tmux (with stash) or `--resume` |
+| `channel_server.py` | the MCP channel that pushes prompts into a session |
+| `activity.py` | incremental transcript reader: tools, todos, tokens, questions |
+| `control.py` | every session and queue action, shared by bot, monitor and panel |
+| `live.py` | dashboards, done cards, questions, autopilot, schedules |
+| `webapp.py`, `webapp/` | the mini app: JSON API, Telegram auth, tunnel, the SPA |
+| `terminal_image.py` | renders a tmux pane to PNG |
+| `bin/claude-inbox` | Claude Code with the inbox channel |
 | `service.py` | the systemd daemon, single-instance pidfile |
 | `inbox.py` | the `inbox` CLI |
 | `claude/` | the skill and the `/inbox` command, copied out by the installer |
-| `tests/` | 249 tests, no network, no real tmux, no real `claude` |
+| `tests/` | 290 tests, no network, no real tmux, no real `claude` |
 
-Python 3.9+ (developed on 3.12) and PyYAML. Nothing else.
+Python 3.9+ (developed on 3.12) and PyYAML; Pillow for terminal screenshots.
 
 ```bash
 python3 -m unittest discover -s tests

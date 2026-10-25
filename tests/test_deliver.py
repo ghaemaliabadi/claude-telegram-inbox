@@ -22,13 +22,17 @@ EMPTY_BOX = "\u2500" * 40 + "\n\u276f \xa0\n" + "\u2500" * 40 + "\n"
 class FakeRun:
     """Stands in for subprocess.run; scripted per tmux subcommand."""
 
-    def __init__(self, pane_exists=True, pane_text=EMPTY_BOX):
+    def __init__(self, pane_exists=True, pane_text=EMPTY_BOX, stashes=False):
         self.calls: list[list[str]] = []
         self.pane_exists = pane_exists
         self.pane_text = pane_text
+        # whether Ctrl+S empties the box, as Claude Code's prompt stash does
+        self.stashes = stashes
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
+        if argv[-1] == "C-s" and self.stashes:
+            self.pane_text = EMPTY_BOX
         stdout, code = "", 0
         if "display-message" in argv:
             stdout, code = ("%7\n", 0) if self.pane_exists else ("", 1)
@@ -81,11 +85,24 @@ class TestTmuxDelivery(DeliverTestCase):
         self.assertIn("line one", typed)
         self.assertIn("line three", typed)
 
-    def test_a_half_typed_prompt_in_the_pane_blocks_delivery(self):
+    def test_a_draft_that_will_not_stash_blocks_delivery(self):
         run = FakeRun(pane_text="\u2500" * 40 + "\n❯ half written thought\n" + "\u2500" * 40)
-        result = deliver(self.session(), "hello", run=run)
+        result = deliver(self.session(), "hello", run=run, sleep=lambda _: None)
         self.assertFalse(result.ok)
-        self.assertEqual(run.sent(), [])
+        # it tried the stash, and typed nothing on top of the draft
+        self.assertEqual(run.sent(), [["tmux", "send-keys", "-t", "%7", "C-s"]])
+
+    def test_a_draft_is_stashed_so_only_the_prompt_is_sent(self):
+        run = FakeRun(pane_text="\u2500" * 40 + "\n❯ half written thought\n" + "\u2500" * 40,
+                      stashes=True)
+        result = deliver(self.session(), "hello", run=run, sleep=lambda _: None)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.reason, "stashed")
+        self.assertEqual(run.sent(), [
+            ["tmux", "send-keys", "-t", "%7", "C-s"],
+            ["tmux", "send-keys", "-t", "%7", "-l", "--", "hello"],
+            ["tmux", "send-keys", "-t", "%7", "Enter"],
+        ])
 
     def test_a_vanished_pane_falls_back_to_headless(self):
         run = FakeRun(pane_exists=False)
@@ -254,9 +271,9 @@ class TestInputBoxDetection(unittest.TestCase):
 class TestForcingPastTheBusyCheck(DeliverTestCase):
     """A rendered-text heuristic must never be a dead end."""
 
-    def test_a_draft_in_the_box_refuses_by_default(self):
+    def test_a_draft_that_cannot_be_stashed_refuses(self):
         run = FakeRun(pane_text=f"{RULE}\n❯ half a thought\n{RULE}\n")
-        result = deliver(self.session(), "hello", run=run)
+        result = deliver(self.session(), "hello", run=run, sleep=lambda _: None)
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "busy")
 
@@ -267,7 +284,7 @@ class TestForcingPastTheBusyCheck(DeliverTestCase):
         self.assertEqual(result.reason, "unclear")
 
     def test_force_types_anyway(self):
-        run = FakeRun(pane_text=f"{RULE}\n❯ half a thought\n{RULE}\n")
+        run = FakeRun(pane_text=" ❯ 1. Yes, I trust this folder\n   2. No, exit\n")
         result = deliver(self.session(), "hello", run=run, force=True)
         self.assertTrue(result.ok)
         self.assertEqual(result.method, "tmux")
@@ -276,6 +293,68 @@ class TestForcingPastTheBusyCheck(DeliverTestCase):
         run = FakeRun(pane_exists=False)
         result = deliver(self.session(), "hello", run=run, force=True)
         self.assertEqual(result.method, "headless")
+
+
+class TestChannelDelivery(DeliverTestCase):
+    """The channel route never touches the pane at all."""
+
+    def session(self, live=True, pane="%7", pid=4242):
+        return Session(session_id="aaaa-1111", name="alpha-1", cwd=self.cwd,
+                       live=live, tmux_pane=pane, project="Alpha", pid=pid)
+
+    def test_a_session_with_the_channel_gets_it_without_keystrokes(self):
+        from deliver import Delivery
+        run = FakeRun(pane_text=f"{RULE}\n❯ my draft\n{RULE}\n")
+        pushed = []
+
+        def channel(session, text, meta):
+            pushed.append((text, meta))
+            return Delivery(True, "channel", "pushed")
+
+        result = deliver(self.session(), "line one\nline two", run=run, channel=channel,
+                         meta={"kind": "continue"})
+        self.assertEqual(result.method, "channel")
+        self.assertEqual(run.sent(), [])
+        # newlines survive: a channel event is not typed, so Enter cannot fire early
+        self.assertEqual(pushed, [("line one\nline two", {"kind": "continue"})])
+
+    def test_no_channel_falls_back_to_tmux(self):
+        run = FakeRun()
+        result = deliver(self.session(), "hello", run=run, channel=lambda *a: None)
+        self.assertEqual(result.method, "tmux")
+
+    def test_channel_flag_is_read_from_the_command_line(self):
+        from deliver import channel_enabled
+        dev = ["claude", "--dangerously-load-development-channels", "server:inbox", "--resume", "x"]
+        both = ["claude", "--channels=plugin:telegram@x,server:inbox"]
+        plain = ["claude", "--resume", "x"]
+        other = ["claude", "--channels", "plugin:telegram@claude-plugins-official"]
+        self.assertTrue(channel_enabled(1, cmdline=lambda pid: dev))
+        self.assertTrue(channel_enabled(1, cmdline=lambda pid: both))
+        self.assertFalse(channel_enabled(1, cmdline=lambda pid: plain))
+        self.assertFalse(channel_enabled(1, cmdline=lambda pid: other))
+        self.assertFalse(channel_enabled(None))
+
+    def test_a_real_socket_round_trip(self):
+        import threading
+        from channel_server import Relay
+        import channel_server
+        import deliver as deliver_module
+
+        sent = []
+        channel_server._send = sent.append
+        folder = Path(tempfile.mkdtemp(dir="/tmp"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        relay = Relay(4242)
+        relay.path = folder / "4242.sock"
+        channel_server.CHANNELS_DIR = folder
+        relay.start()
+        self.addCleanup(relay.stop)
+        result = deliver_module.push_channel(self.session(), "hi there", {"msg_id": "7"},
+                                             channels_dir=folder, enabled=lambda pid: True)
+        self.assertTrue(result and result.ok)
+        self.assertEqual(sent[0]["method"], "notifications/claude/channel")
+        self.assertEqual(sent[0]["params"], {"content": "hi there", "meta": {"msg_id": "7"}})
 
 
 if __name__ == "__main__":

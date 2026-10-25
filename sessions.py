@@ -254,9 +254,20 @@ class SessionIndex:
         kind = record.get("type")
         if kind not in ("user", "assistant") or record.get("isSidechain"):
             return None
-        if kind == "user" and record.get("promptSource") not in _REAL_PROMPT_SOURCES:
-            return None
+        if kind == "user":
+            # Older Claude Code marks real prompts with a promptSource; newer
+            # versions with origin.kind ("human", or "channel" for ones the
+            # inbox pushed). Everything else is tool output fed back.
+            origin = (record.get("origin") or {}).get("kind")
+            if record.get("toolUseResult") is not None:
+                return None
+            if origin not in ("human", "channel") and \
+                    record.get("promptSource") not in _REAL_PROMPT_SOURCES:
+                return None
         text = _text_of(record.get("message") or {})
+        if kind == "user":
+            from activity import clean_prompt
+            text, _ = clean_prompt(text)
         if not text:
             return None
         return Turn(role=kind, text=text, at=_timestamp(record.get("timestamp")))

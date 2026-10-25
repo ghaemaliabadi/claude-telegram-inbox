@@ -17,15 +17,18 @@ disk, so a crash mid-download costs a redelivery, never a message.
 from __future__ import annotations
 
 import logging
+import re
+import subprocess
 import threading
 import time
-from datetime import datetime, timezone
-
-from deliver import deliver as deliver_prompt, run_headless
-from sessions import SessionIndex
-from store import HOLDING, InboxMessage, Store, safe_filename
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from control import MODELS, Hub, build_continue_prompt  # noqa: F401 (re-exported)
+from deliver import deliver as deliver_prompt, run_headless
+from fmt import clip, esc, local_time, md, one_line
+from sessions import SessionIndex
+from store import HOLDING, InboxMessage, Store, safe_filename
 from telegram_api import DOWNLOAD_LIMIT, TelegramError
 
 LOG = logging.getLogger("telegram-inbox.bot")
@@ -38,16 +41,31 @@ SAVED_REACTION = "👀"
 DONE_REACTION = "✍"
 
 HELP = (
-    "پیام‌هایت را همین‌جا بفرست (متن، عکس، فایل)؛ ذخیره می‌شوند تا کلاد "
-    "به‌ترتیب انجامشان دهد.\n\n"
+    "پیام‌هایت را همین‌جا بفرست (متن، عکس، فایل، ویس)؛ ذخیره می‌شوند تا کلاد "
+    "به‌ترتیب انجامشان دهد. ویس خودش متن می‌شود.\n\n"
+    "📁 صف\n"
     "/projects — انتخاب پروژه\n"
     "/project <name> — رفتن مستقیم به یک پروژه\n"
     "/status — چند پیام در صف است\n"
-    "/queue — فهرست پیام‌های در صف (هرکدام ریپلای می‌شود تا بشود پرید سراغش)\n"
-    "/clear — خالی کردن صف (با تأیید)\n"
-    "/sessions — انتخاب سشن کلاد\n"
-    "/last [n] — چند پیام آخر آن سشن\n"
-    "/continue [توضیح] — «فایل‌ها را فرستادم، کارت را ادامه بده»\n"
+    "/queue — فهرست صف، هرکدام با دکمه‌ی ارسال/حذف/جابه‌جایی\n"
+    "/clear — خالی کردن صف (با تأیید)\n\n"
+    "🧠 سشن‌ها\n"
+    "/sessions — همه‌ی سشن‌ها با وضعیت زنده\n"
+    "/session — کارت سشن انتخاب‌شده با همه‌ی دکمه‌ها\n"
+    "/new [پروژه] — سشن تازه در tmux\n"
+    "/continue [توضیح] — صف را به سشن بده (فقط چیزهایی که هنوز نگرفته)\n"
+    "/continue! [توضیح] — همه‌ی صف را دوباره بده\n"
+    "/last [n] — چند پیام آخر سشن\n"
+    "/stop — توقف کار فعلی (Esc)\n"
+    "/shot — اسکرین‌شات ترمینال\n"
+    "/diff — فایل diff تغییرات\n"
+    "/model opus|sonnet|haiku — عوض کردن مدل\n"
+    "/compact — فشرده کردن کانتکست\n"
+    "/watch — داشبورد زنده و اعلان پایان کار برای این سشن (روشن/خاموش)\n"
+    "/autopilot — هر وقت سشن بیکار شد، پیام بعدی صف را خودش بدهد\n"
+    "/later 21:30 متن  یا  /later 2h متن — ارسال زمان‌دار\n"
+    "/panel — باز کردن پنل (مینی‌اپ)\n\n"
+    "💡 روی داشبورد یا کارت «تمام شد» هر سشن ریپلای کنی، مستقیم به همان سشن می‌رود.\n"
     "/help — همین راهنما"
 )
 
@@ -57,11 +75,11 @@ TELEGRAM_LIMIT = 4000
 
 # why the text could not simply be typed into the session's terminal
 REFUSAL_REASONS = {
-    "busy": "چیزی در کادر ورودی آن سشن تایپ شده و نمی‌خواهم رویش بنویسم.\n"
-            "یا پاکش کن، یا /continue! بزن تا با اجبار بفرستم.",
+    "busy": "چیزی در کادر ورودی آن سشن تایپ شده و نشد کنارش بگذارم (Ctrl+S).\n"
+            "از پنل ترمینالش را ببین، یا سشن را با کانال inbox باز کن تا دیگر تایپی لازم نباشد.",
     "unclear": "کادر ورودی آن سشن خالی به نظر نمی‌رسد — احتمالاً یک دیالوگ باز است "
                "(اجازه‌ی دسترسی، تأیید پوشه، انتخاب مدل …).\n"
-               "اول جوابش را بده، یا اگر مطمئنی /continue! بزن.",
+               "اول جوابش را بده (از پنل → ترمینال)، یا اگر مطمئنی /continue! بزن.",
 }
 
 FALLBACK_REASONS = {
@@ -70,29 +88,6 @@ FALLBACK_REASONS = {
     "pane_gone": "پنجره‌ی tmux این سشن دیگر وجود ندارد",
 }
 
-
-def build_continue_prompt(messages, note: str = "") -> str:
-    """The text handed to a Claude session by /continue.
-
-    Written in Persian because it is the user speaking to their own session.
-    """
-    lines = []
-    if messages:
-        lines.append("چند فایل/پیام در تلگرام برایت فرستادم؛ روی همین سیستم ذخیره شده‌اند:")
-        for message in messages:
-            head = " ".join((message.text or "(بدون متن)").split())[:200]
-            lines.append(f"• #{message.message_id} — «{head}»")
-            for attachment in message.media_paths():
-                lines.append(f"    {attachment}")
-        lines.append(
-            "کارت را بر همین اساس ادامه بده. عکس‌ها را هم حتماً باز کن و ببین. "
-            "بعد از انجام هرکدام، inbox done <id> --note \"...\" بزن."
-        )
-    if note:
-        lines.append(note)
-    if not lines:
-        lines.append("کارت را ادامه بده.")
-    return "\n".join(lines)
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
@@ -160,15 +155,63 @@ def _attachments(message: dict) -> list[tuple[str, str, str | None, int]]:
     return found
 
 
+TRANSCRIBE_SCRIPT = Path.home() / ".claude" / "skills" / "telegram-inbox" / "transcribe.sh"
+
+
+def transcribe_voice(path: Path) -> str:
+    """Voice to Persian text with the skill's own script (Groq whisper)."""
+    if not TRANSCRIBE_SCRIPT.exists():
+        return ""
+    try:
+        result = subprocess.run(["bash", str(TRANSCRIBE_SCRIPT), str(path)],
+                                capture_output=True, text=True, timeout=600)
+    except Exception as exc:
+        LOG.info("transcription failed: %s", exc)
+        return ""
+    if result.returncode != 0:
+        LOG.info("transcription failed: %s", (result.stderr or "")[-300:])
+        return ""
+    return result.stdout.strip()
+
+
+_LATER = re.compile(r"^(?:(\d{1,2}):(\d{2})|(\d+)\s*(m|min|h|d))\s+(.+)$", re.S | re.I)
+
+
+def parse_later(argument: str, now: float, tz_name: str = "Asia/Tehran"):
+    """"21:30 text" or "45m text" / "2h text" -> (epoch, text), else None."""
+    match = _LATER.match(argument.strip())
+    if not match:
+        return None
+    hour, minute, amount, unit, text = match.groups()
+    if amount:
+        seconds = int(amount) * {"m": 60, "min": 60, "h": 3600, "d": 86400}[unit.lower()]
+        return now + seconds, text.strip()
+    try:
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo(tz_name)
+    except Exception:
+        zone = timezone.utc
+    local = datetime.fromtimestamp(now, zone)
+    target = local.replace(hour=int(hour) % 24, minute=int(minute), second=0, microsecond=0)
+    if target.timestamp() <= now:
+        target += timedelta(days=1)
+    return target.timestamp(), text.strip()
+
+
 class InboxBot:
     def __init__(self, store: Store, api, now=time.time, album_debounce: float = 2.0,
-                 sessions=None, deliver=deliver_prompt):
+                 sessions=None, deliver=deliver_prompt, hub=None, webapp_url=lambda: None,
+                 transcriber=None):
         self.store = store
         self.api = api
         self.now = now
         self.album_debounce = album_debounce
         self.sessions = sessions if sessions is not None else SessionIndex(store)
         self.deliver = deliver
+        self.hub = hub or Hub(store, sessions=self.sessions, deliver=deliver, now=now)
+        self.monitor = None  # set by the service once the live monitor runs
+        self.webapp_url = webapp_url
+        self.transcriber = transcriber if transcriber is not None else transcribe_voice
         self._albums: dict[str, dict] = {}
         self._durable: list[int] = []
 
@@ -303,16 +346,63 @@ class InboxBot:
             meta=meta,
         )
 
-        project = self.active_project()
+        target = self._routed_session(first)
+        project = (target.project if target and target.project else None) or self.active_project()
         if project:
-            self.store.save(project, message, media)
+            path = self.store.save(project, message, media)
             self._extend_sticky(project)
             self._react(chat_id, first["message_id"], SAVED_REACTION)
-            self._send_receipt(chat_id, first["message_id"], project, kinds, names,
-                               bool(text), errors)
+            if target:
+                self._send_direct(chat_id, self.store.load(path), target, kinds)
+            else:
+                receipt = self._send_receipt(chat_id, first["message_id"], project, kinds, names,
+                                             bool(text), errors)
+                self._maybe_transcribe(path, kinds, chat_id, receipt)
         else:
-            self.store.save(HOLDING, message, media)
+            path = self.store.save(HOLDING, message, media)
             self._ask_for_project(chat_id)
+            self._maybe_transcribe(path, kinds, chat_id, None)
+
+    def _routed_session(self, message: dict):
+        """A reply to a session's message, or a message in its topic, goes to it."""
+        replied = (message.get("reply_to_message") or {}).get("message_id")
+        state = self.store.state
+        reference = None
+        if replied:
+            reference = (state.get("session_messages") or {}).get(str(replied))
+        thread = message.get("message_thread_id")
+        if not reference and thread and message.get("is_topic_message"):
+            for session_id, topic in (state.get("topics") or {}).items():
+                if topic == thread:
+                    reference = session_id
+                    break
+        return self.hub.find(reference) if reference else None
+
+    def _send_direct(self, chat_id, stored: InboxMessage, session, kinds) -> None:
+        """Hand one message straight to the session it was addressed to."""
+        if kinds and any(k in kinds for k in ("voice", "audio", "video_note")):
+            self._transcribe_now(stored)
+            stored = self.store.load(stored.path)
+        result = self.hub.send_item(stored, session, spawn=False)
+        if not result.ok:
+            why = REFUSAL_REASONS.get(result.reason) or result.detail
+            self._safe(self.api.send_message, chat_id,
+                       f"⚠️ به {session.name} نرسید؛ در صف {stored.project} ماند.\n{why}",
+                       reply_to_message_id=stored.message_id)
+            return
+        self._react(chat_id, stored.message_id, "⚡")
+        if result.method == "headless":
+            self.spawn_headless(result, chat_id)
+        if self.monitor:
+            self.monitor.remember_message(stored.message_id, session.session_id)
+
+    def _receipt_keyboard(self, message_id) -> dict:
+        return {"inline_keyboard": [[
+            {"text": "▶️ همین الان بفرست", "callback_data": f"i:send:{message_id}",
+             "style": "primary"},
+            {"text": "📁", "callback_data": f"i:mv:{message_id}"},
+            {"text": "🗑", "callback_data": f"i:del:{message_id}"},
+        ]]}
 
     def _send_receipt(self, chat_id, message_id, project, kinds, names, has_text, errors):
         """Tell the user exactly what was understood and filed."""
@@ -325,8 +415,50 @@ class InboxBot:
             lines.append("📎 " + "، ".join(names))
         if errors:
             lines.append("⚠ " + "؛ ".join(errors))
-        self._safe(self.api.send_message, chat_id, "\n".join(lines),
-                   reply_to_message_id=message_id)
+        return self._safe(self.api.send_message, chat_id, "\n".join(lines),
+                          reply_to_message_id=message_id,
+                          reply_markup=self._receipt_keyboard(message_id))
+
+    # --------------------------------------------------------------- voice
+    def _voice_path(self, message: InboxMessage):
+        for path in message.media_paths():
+            if path.suffix.lower() in (".ogg", ".oga", ".mp3", ".m4a", ".wav", ".mp4", ".opus"):
+                return path
+        return None
+
+    def _transcribe_now(self, message: InboxMessage) -> str:
+        audio = self._voice_path(message)
+        if not audio or not self.transcriber or message.meta.get("transcribed"):
+            return ""
+        text = (self.transcriber(audio) or "").strip()
+        if text and message.path and message.path.exists():
+            body = (message.text + "\n\n" if message.text else "") + f"🎙 متن ویس:\n{text}"
+            fresh = self.store.load(message.path)
+            fresh.text = body
+            fresh.meta["transcribed"] = True
+            from store import _render, _atomic_write_text
+            _atomic_write_text(message.path, _render(fresh))
+        return text
+
+    def _maybe_transcribe(self, path, kinds, chat_id, receipt) -> None:
+        if not kinds or not any(k in kinds for k in ("voice", "audio", "video_note")):
+            return
+        if not self.transcriber:
+            return
+
+        def worker():
+            try:
+                message = self.store.load(path)
+            except OSError:
+                return  # moved already; the skill can still transcribe it
+            text = self._transcribe_now(message)
+            if text and receipt:
+                self._safe(self.api.send_message, chat_id,
+                           f"🎙 <b>متن ویس</b>\n<blockquote expandable>{esc(clip(text, 3500))}"
+                           "</blockquote>", reply_to_message_id=message.message_id,
+                           parse_mode="HTML")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _collect_media(self, parts: list[dict]):
         """Download everything attached; report what was seen, saved and lost.
@@ -455,6 +587,18 @@ class InboxBot:
             self._choose_session(query, data[2:], chat_id, prompt_id)
             return
 
+        handlers = {"x:": self._on_session_action, "q:": self._on_answer,
+                    "i:": self._on_item_action, "n:": self._on_new_session,
+                    "m:": self._on_model_choice}
+        for prefix, handler in handlers.items():
+            if data.startswith(prefix):
+                try:
+                    handler(query, data[len(prefix):], chat_id, prompt_id)
+                except Exception:
+                    LOG.exception("callback %s failed", data)
+                    self._safe(self.api.answer_callback_query, query["id"], "خطا شد")
+                return
+
         if data.startswith("clear:"):
             self._do_clear(query, data[6:], chat_id, prompt_id)
             return
@@ -515,7 +659,11 @@ class InboxBot:
         elif command == "/sessions":
             self._offer_sessions(chat_id)
         elif command == "/session":
-            self._safe(self.api.send_message, chat_id, self._session_text())
+            session = self.selected_session()
+            if session:
+                self._send_card(chat_id, session)
+            else:
+                self._safe(self.api.send_message, chat_id, self._session_text())
         elif command == "/last":
             self._show_tail(chat_id, argument)
         elif command in ("/continue", "/continue!"):
@@ -524,6 +672,32 @@ class InboxBot:
             self._show_queue(chat_id)
         elif command == "/clear":
             self._ask_to_clear(chat_id)
+        elif command in ("/stop", "/shot", "/diff", "/compact", "/watch", "/autopilot",
+                         "/close", "/channel"):
+            session = self.selected_session()
+            if not session:
+                self._safe(self.api.send_message, chat_id, "هیچ سشنی پیدا نشد. /sessions")
+                return
+            action = {"/shot": "shot", "/diff": "diff", "/stop": "stop", "/compact": "compact",
+                      "/watch": "watch", "/autopilot": "pilot", "/close": "close",
+                      "/channel": "chan"}[command]
+            self._session_action(action, session, chat_id, None)
+        elif command == "/model":
+            session = self.selected_session()
+            if session and argument in MODELS:
+                result = self.hub.set_model(session, argument)
+                self._safe(self.api.send_message, chat_id,
+                           f"🧠 مدل {session.name} ← {argument}" if result.ok
+                           else f"⚠️ نشد: {result.detail}")
+            elif session:
+                self._safe(self.api.send_message, chat_id, f"مدل {session.name}؟",
+                           reply_markup=self._model_keyboard(session))
+        elif command == "/new":
+            self._offer_new_session(chat_id, argument)
+        elif command == "/later":
+            self._schedule(chat_id, argument)
+        elif command in ("/panel", "/app"):
+            self._offer_panel(chat_id)
         else:
             self._safe(self.api.send_message, chat_id, HELP)
 
@@ -562,11 +736,20 @@ class InboxBot:
         for index, message in enumerate(shown, 1):
             kinds = message.meta.get("kinds") or {}
             body = " ".join(message.text.split())[:120] or "(بدون متن)"
+            flags = ""
+            if message.meta.get("priority"):
+                flags += " 📌"
+            if message.meta.get("delivered_at"):
+                flags += " 📤 تحویل‌شده"
+            keyboard = self._receipt_keyboard(message.message_id)
+            keyboard["inline_keyboard"][0].insert(1, {"text": "⬆️",
+                                                      "callback_data": f"i:up:{message.message_id}"})
             self._safe(
                 self.api.send_message, chat_id,
                 f"{fa(index)}. #{message.message_id} · {icon_for(kinds)} "
-                f"{describe(kinds, bool(message.text))}\n{body}",
+                f"{describe(kinds, bool(message.text))}{flags}\n{body}",
                 reply_to_message_id=message.message_id,
+                reply_markup=keyboard,
             )
 
     def _ask_to_clear(self, chat_id) -> None:
@@ -603,26 +786,398 @@ class InboxBot:
         return chosen or self.sessions.latest(self.active_project())
 
     def _offer_sessions(self, chat_id) -> None:
-        found = self.sessions.recent(limit=12)
+        found = self.hub.recent(limit=14)
         if not found:
             self._safe(self.api.send_message, chat_id, "هیچ سشنی پیدا نشد.")
             return
-        buttons = [[{"text": s.label, "callback_data": f"s:{s.session_id}"}] for s in found]
-        self._safe(self.api.send_message, chat_id, "کدام سشن؟",
-                   reply_markup={"inline_keyboard": buttons})
+        chosen = self.store.state.get("selected_session")
+        lines = ["🧠 <b>سشن‌ها</b>"]
+        buttons = []
+        for session in found:
+            info = self.hub.describe(session)
+            act = info.get("activity") or {}
+            icon = {"busy": "🟢", "idle": "⚪️", "asking": "❓", "closed": "⚫️"}.get(
+                info["status"], "🔵" if session.live else "⚫️")
+            mark = " ✦" if session.session_id == chosen else ""
+            extra = []
+            if info["queue"]:
+                extra.append(f"📥{fa(info['queue'])}")
+            if info["channel"]:
+                extra.append("🔌")
+            if info["watched"]:
+                extra.append("👁")
+            tail = f" {' '.join(extra)}" if extra else ""
+            if session.live:
+                doing = ""
+                if info["status"] == "busy" and act.get("tools"):
+                    tool = act["tools"][-1]
+                    doing = f"\n   {tool['icon']} <code>{esc(one_line(tool['summary'], 48))}</code>"
+                lines.append(f"{icon} <b>{esc(info['name'])}</b> · {esc(session.project or '')}"
+                             f"{tail}{mark}{doing}")
+            label = f"{icon} {info['name']} · {session.project or (session.cwd.name if session.cwd else '?')}"
+            buttons.append([{"text": clip(label, 60), "callback_data": f"s:{session.session_id}"}])
+        closed = sum(1 for s in found if not s.live)
+        if closed:
+            lines.append(f"<i>+ {fa(closed)} سشن بسته (دکمه‌ها)</i>")
+        url = self.webapp_url()
+        if url:
+            buttons.append([{"text": "📱 همه در پنل", "web_app": {"url": url}}])
+        self._safe(self.api.send_message, chat_id, "\n".join(lines),
+                   reply_markup={"inline_keyboard": buttons}, parse_mode="HTML")
 
     def _choose_session(self, query, reference, chat_id, prompt_id) -> None:
-        session = self.sessions.find(reference)
+        session = self.hub.find(reference)
         if not session:
             self._safe(self.api.answer_callback_query, query["id"], "این سشن دیگر نیست")
             return
         self.store.set_state(selected_session=session.session_id)
         if session.project:
             self._extend_sticky(session.project)
-        if chat_id and prompt_id:
-            self._safe(self.api.edit_message_text, chat_id, prompt_id,
-                       f"🧠 {session.label}")
         self._safe(self.api.answer_callback_query, query["id"], session.name)
+        self._send_card(chat_id, session)
+
+    # ----------------------------------------------------------- session card
+    def card_text(self, session) -> str:
+        info = self.hub.describe(session)
+        act = info.get("activity") or {}
+        state = {"busy": "🟢 در حال کار", "idle": "⚪️ بیکار", "asking": "❓ منتظر جواب",
+                 "closed": "⚫️ بسته"}.get(info["status"], info["status"])
+        route = "🔌 کانال (بدون تایپ)" if info["channel"] else (
+            "⌨️ tmux" if info["tmux"] else "⚙️ headless")
+        lines = [f"🧠 <b>{esc(info['name'])}</b> · {esc(session.project or '')}",
+                 f"{state} · {route}"]
+        if act.get("model"):
+            from fmt import model_label, tokens
+            lines.append(f"🧠 {esc(model_label(act['model']))} · 📦 {tokens(act.get('context_tokens'))}")
+        if info["queue"]:
+            lines.append(f"📥 {fa(info['queue'])} پیام در صف {esc(session.project)}")
+        if act.get("prompt"):
+            lines.append(f"<blockquote>👤 {esc(one_line(act['prompt'], 200))}</blockquote>")
+        if act.get("last_text"):
+            lines.append(f"<blockquote expandable>🤖 {md(clip(act['last_text'], 1200))}</blockquote>")
+        if act.get("recap"):
+            lines.append(f"📝 <i>{esc(one_line(act['recap'], 300))}</i>")
+        return "\n".join(lines)
+
+    def card_keyboard(self, session) -> dict:
+        ref = session.session_id[:8]
+        info_watch = session.session_id in (self.store.state.get("watched") or [])
+        pilot = (self.store.state.get("autopilot") or {}).get(session.project or "") == \
+            session.session_id
+        rows = []
+        if session.live:
+            rows.append([
+                {"text": "▶️ ادامه با صف", "callback_data": f"x:cont:{ref}", "style": "primary"},
+                {"text": "⏸ توقف", "callback_data": f"x:stop:{ref}"},
+            ])
+            rows.append([
+                {"text": "📸 ترمینال", "callback_data": f"x:shot:{ref}"},
+                {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"},
+                {"text": "📄 diff", "callback_data": f"x:diff:{ref}"},
+            ])
+            rows.append([
+                {"text": ("👁 دنبال می‌کنم" if info_watch else "👁 دنبال کن"),
+                 "callback_data": f"x:watch:{ref}"},
+                {"text": ("🤖 خلبان: روشن" if pilot else "🤖 خلبان: خاموش"),
+                 "callback_data": f"x:pilot:{ref}"},
+            ])
+            rows.append([
+                {"text": "🧠 مدل", "callback_data": f"x:model:{ref}"},
+                {"text": "🗜 compact", "callback_data": f"x:compact:{ref}"},
+                {"text": "🚀 کامیت", "callback_data": f"x:commit:{ref}"},
+            ])
+            extra = []
+            if not self.hub.has_channel(session) and session.tmux_pane:
+                extra.append({"text": "🔌 روشن کردن کانال", "callback_data": f"x:chan:{ref}"})
+            extra.append({"text": "⏹ بستن", "callback_data": f"x:close:{ref}", "style": "danger"})
+            rows.append(extra)
+        else:
+            rows.append([
+                {"text": "▶️ باز کردن زنده در tmux", "callback_data": f"x:resume:{ref}",
+                 "style": "primary"},
+                {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"},
+            ])
+        url = self.webapp_url()
+        if url:
+            rows.append([{"text": "📱 باز کردن در پنل",
+                          "web_app": {"url": f"{url}/?s={session.session_id}"}}])
+        return {"inline_keyboard": rows}
+
+    def _send_card(self, chat_id, session, edit_id=None) -> None:
+        text, markup = self.card_text(session), self.card_keyboard(session)
+        if edit_id:
+            try:
+                self.api.edit_message_text(chat_id, edit_id, text, reply_markup=markup,
+                                           parse_mode="HTML")
+                return
+            except Exception as exc:
+                if isinstance(exc, TelegramError) and exc.not_modified:
+                    return
+        sent = self._safe(self.api.send_message, chat_id, text, reply_markup=markup,
+                          parse_mode="HTML")
+        if sent and self.monitor:
+            self.monitor.remember_message(sent.get("message_id"), session.session_id)
+
+    def _model_keyboard(self, session) -> dict:
+        ref = session.session_id[:8]
+        return {"inline_keyboard": [[{"text": m.capitalize(), "callback_data": f"m:{ref}:{m}"}
+                                     for m in MODELS]]}
+
+    def _on_model_choice(self, query, data, chat_id, prompt_id) -> None:
+        ref, _, model = data.partition(":")
+        session = self.hub.find(ref)
+        if not session:
+            self._safe(self.api.answer_callback_query, query["id"], "سشن پیدا نشد")
+            return
+        result = self.hub.set_model(session, model)
+        self._safe(self.api.answer_callback_query, query["id"],
+                   f"مدل ← {model}" if result.ok else "نشد: " + result.detail[:150],
+                   show_alert=not result.ok)
+        if result.ok and prompt_id:
+            self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                       f"🧠 مدل {session.name} ← {model}")
+
+    def _on_session_action(self, query, data, chat_id, prompt_id) -> None:
+        action, _, ref = data.partition(":")
+        session = self.hub.find(ref)
+        if not session:
+            self._safe(self.api.answer_callback_query, query["id"], "این سشن دیگر نیست")
+            return
+        self._session_action(action, session, chat_id, query, prompt_id)
+
+    def _session_action(self, action, session, chat_id, query, prompt_id=None) -> None:
+        def answer(text="", alert=False):
+            if query:
+                self._safe(self.api.answer_callback_query, query["id"], text[:190],
+                           show_alert=alert)
+            elif text:
+                self._safe(self.api.send_message, chat_id, text)
+
+        if action == "stop":
+            answer("⏸ Esc زده شد" if self.hub.interrupt(session) else "در tmux نیست؛ نشد",
+                   alert=not session.tmux_pane)
+        elif action == "shot":
+            answer("📸 دارم می‌گیرم…")
+            path = self.hub.screenshot(session)
+            if not path:
+                self._safe(self.api.send_message, chat_id, "این سشن ترمینالی ندارد که ببینم.")
+                return
+            self._safe(self.api.send_document, chat_id, path,
+                       caption=f"📸 {session.name} · {local_time(pattern='%H:%M:%S')}")
+        elif action == "diff":
+            path = self.hub.diff_file(session)
+            if not path:
+                answer("تغییری نیست ✨", alert=True)
+                return
+            answer("📄")
+            from activity import git_summary
+            git = git_summary(session.cwd)
+            caption = (f"📄 {session.project} · {git.get('branch', '')} · "
+                       f"+{git.get('insertions', 0)} −{git.get('deletions', 0)}")
+            self._safe(self.api.send_document, chat_id, path, caption=caption)
+        elif action == "commit":
+            result = self.hub.deliver(
+                session,
+                "تغییرات فعلی را طبق قوانین همین پروژه کامیت و پوش کن (پیام کامیت انگلیسی). "
+                "اگر چیزی نباید کامیت شود یا تستی شکسته است، اول بگو.",
+                meta={"kind": "commit"}, spawn=False)
+            if result.ok and result.method == "headless":
+                self.spawn_headless(result, chat_id)
+            answer("🚀 به سشن گفتم کامیت و پوش کند" if result.ok else "نشد: " + result.detail,
+                   alert=not result.ok)
+        elif action == "last":
+            answer()
+            self.store.set_state(selected_session=session.session_id)
+            self._show_tail(chat_id, "6")
+        elif action == "refresh":
+            if self.monitor:
+                self.monitor.refresh(session)
+            answer("🔄")
+        elif action == "watch":
+            on = session.session_id not in (self.store.state.get("watched") or [])
+            self.hub.watch(session.session_id, on)
+            answer("👁 داشبورد زنده و اعلان پایان روشن شد" if on else "👁 دیگر دنبالش نمی‌کنم")
+            if prompt_id and query:
+                self._send_card(chat_id, session, edit_id=prompt_id)
+        elif action == "pilot":
+            if not session.project:
+                answer("این سشن پروژه‌ی مشخصی ندارد", alert=True)
+                return
+            on = (self.store.state.get("autopilot") or {}).get(session.project) != session.session_id
+            self.hub.set_autopilot(session.project, session.session_id if on else None)
+            if on:
+                self.hub.watch(session.session_id, True)
+            answer(f"🤖 خلبان خودکار {'روشن' if on else 'خاموش'} شد — صف {session.project}"
+                   + (" هر بار که بیکار شد، پیام بعدی را می‌گیرد" if on else ""), alert=on)
+            if prompt_id and query:
+                self._send_card(chat_id, session, edit_id=prompt_id)
+        elif action == "model":
+            answer()
+            self._safe(self.api.send_message, chat_id, f"🧠 مدل {session.name}؟",
+                       reply_markup=self._model_keyboard(session))
+        elif action == "compact":
+            result = self.hub.slash(session, "/compact")
+            answer("🗜 compact شروع شد" if result.ok else "نشد: " + result.detail,
+                   alert=not result.ok)
+        elif action == "cont":
+            answer()
+            self.store.set_state(selected_session=session.session_id)
+            self._continue(chat_id, "")
+        elif action == "close":
+            ok = self.hub.close(session)
+            answer("⏹ بسته شد" if ok else "نشد ببندمش", alert=not ok)
+        elif action == "resume":
+            ok, detail = self.hub.resume_live(session)
+            answer(("▶️ در tmux باز شد: " + detail) if ok else "نشد: " + detail, alert=True)
+        elif action == "chan":
+            answer("🔌 دارم سشن را با کانال دوباره باز می‌کنم…")
+
+            def worker():
+                ok, detail = self.hub.restart_with_channel(session)
+                text = ("🔌 " + session.name + " با کانال inbox دوباره باز شد؛ از این به بعد "
+                        "پیام‌ها بدون تایپ و بدون دست زدن به پیش‌نویس می‌رسند.") if ok else \
+                    f"⚠️ کانال روشن نشد: {detail}"
+                self._safe(self.api.send_message, chat_id, text)
+            threading.Thread(target=worker, daemon=True).start()
+        else:
+            answer()
+
+    def _on_answer(self, query, data, chat_id, prompt_id) -> None:
+        """A tap on one of the options of a question Claude asked."""
+        ref, _, number = data.partition(":")
+        session = self.hub.find(ref)
+        if not session or not number.isdigit():
+            self._safe(self.api.answer_callback_query, query["id"], "دیگر معتبر نیست")
+            return
+        ok = self.hub.press(session, [number])
+        self._safe(self.api.answer_callback_query, query["id"],
+                   f"گزینه‌ی {fa(number)} زده شد" if ok else "نشد؛ از پنل → ترمینال جواب بده",
+                   show_alert=not ok)
+        if ok and prompt_id:
+            self._safe(self.api.edit_message_reply_markup, chat_id, prompt_id, None)
+
+    # ------------------------------------------------------------ queue items
+    def _on_item_action(self, query, data, chat_id, prompt_id) -> None:
+        parts = data.split(":")
+        action, message_id = parts[0], parts[1] if len(parts) > 1 else ""
+        if action == "unsched":
+            self.hub.unschedule(message_id)
+            self._safe(self.api.answer_callback_query, query["id"], "لغو شد")
+            if prompt_id:
+                self._safe(self.api.edit_message_text, chat_id, prompt_id, "⏰ لغو شد.")
+            return
+        message = self.hub.find_item(int(message_id)) if message_id.isdigit() else None
+        if not message:
+            self._safe(self.api.answer_callback_query, query["id"], "این پیام دیگر در صف نیست")
+            if prompt_id:
+                self._safe(self.api.edit_message_reply_markup, chat_id, prompt_id, None)
+            return
+        if action == "send":
+            session = self.hub.session_for_project(message.project) or self.selected_session()
+            if not session:
+                self._safe(self.api.answer_callback_query, query["id"],
+                           "سشن بازی برای این پروژه نیست. /new", show_alert=True)
+                return
+            result = self.hub.send_item(message, session, spawn=False)
+            if result.ok and result.method == "headless":
+                self.spawn_headless(result, chat_id)
+            how = {"channel": "🔌 از کانال", "tmux": "⌨️ تایپ شد", "headless": "⚙️ headless"}
+            self._safe(self.api.answer_callback_query, query["id"],
+                       f"▶️ به {session.name} رسید ({how.get(result.method, '')})" if result.ok
+                       else "⚠️ " + (REFUSAL_REASONS.get(result.reason) or result.detail)[:180],
+                       show_alert=not result.ok)
+            if result.ok and prompt_id:
+                self._safe(self.api.edit_message_reply_markup, chat_id, prompt_id, None)
+                self._react(chat_id, message.message_id, "⚡")
+        elif action == "del":
+            self.hub.drop(message)
+            self._safe(self.api.answer_callback_query, query["id"], "🗑 از صف برداشته شد")
+            if prompt_id:
+                self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                           f"🗑 پیام #{fa(message.message_id)} از صف {message.project} برداشته شد.")
+        elif action == "up":
+            self.hub.bump(message, True)
+            self._safe(self.api.answer_callback_query, query["id"], "⬆️ رفت بالای صف")
+        elif action == "mv":
+            names = sorted(self.store.projects())
+            buttons = [{"text": n, "callback_data": f"i:to:{message.message_id}:{i}"}
+                       for i, n in enumerate(names) if n != message.project]
+            rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+            self._safe(self.api.answer_callback_query, query["id"], "")
+            self._safe(self.api.send_message, chat_id, "📁 به کدام پروژه برود؟",
+                       reply_markup={"inline_keyboard": rows},
+                       reply_to_message_id=message.message_id)
+        elif action == "to" and len(parts) > 2 and parts[2].isdigit():
+            names = sorted(self.store.projects())
+            index = int(parts[2])
+            if index >= len(names):
+                self._safe(self.api.answer_callback_query, query["id"], "پروژه پیدا نشد")
+                return
+            self.hub.move(message, names[index])
+            self._safe(self.api.answer_callback_query, query["id"], f"📁 {names[index]}")
+            if prompt_id:
+                self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                           f"📁 پیام #{fa(message.message_id)} رفت به صف {names[index]}")
+        else:
+            self._safe(self.api.answer_callback_query, query["id"], "")
+
+    # ------------------------------------------------------------ new session
+    def _offer_new_session(self, chat_id, argument: str) -> None:
+        names = sorted(self.store.projects())
+        if argument and argument.split()[0] in names:
+            project = argument.split()[0]
+            ok, detail = self.hub.new_session(project)
+            self._safe(self.api.send_message, chat_id,
+                       f"🆕 سشن تازه در {project} باز شد (tmux: {detail}). چند ثانیه بعد در /sessions هست."
+                       if ok else f"⚠️ نشد: {detail}")
+            return
+        buttons = [{"text": n, "callback_data": f"n:{i}"} for i, n in enumerate(names)]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        self._safe(self.api.send_message, chat_id, "🆕 سشن تازه در کدام پروژه؟",
+                   reply_markup={"inline_keyboard": rows})
+
+    def _on_new_session(self, query, data, chat_id, prompt_id) -> None:
+        names = sorted(self.store.projects())
+        if not data.isdigit() or int(data) >= len(names):
+            self._safe(self.api.answer_callback_query, query["id"], "پروژه پیدا نشد")
+            return
+        project = names[int(data)]
+        ok, detail = self.hub.new_session(project)
+        self._safe(self.api.answer_callback_query, query["id"], "🆕" if ok else "نشد")
+        if prompt_id:
+            self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                       f"🆕 سشن تازه در {project} باز شد (tmux: {detail}).\n"
+                       "با کانال inbox بالا می‌آید، پس پیام‌ها مستقیم می‌رسند." if ok
+                       else f"⚠️ نشد: {detail}")
+        if ok:
+            self._extend_sticky(project)
+
+    # ---------------------------------------------------------------- later
+    def _schedule(self, chat_id, argument: str) -> None:
+        parsed = parse_later(argument, self.now(), self.store.config.get("timezone") or "Asia/Tehran")
+        if not parsed:
+            self._safe(self.api.send_message, chat_id,
+                       "مثال:\n/later 21:30 تست‌ها را اجرا کن\n/later 2h گزارش امروز را بده")
+            return
+        at, text = parsed
+        session = self.selected_session()
+        project = self.active_project() or (session.project if session else None)
+        entry = self.hub.schedule(at, text, session.session_id if session else None, project)
+        where = session.name if session else (project or "—")
+        self._safe(self.api.send_message, chat_id,
+                   f"⏰ ساعت {local_time(at)} به {where} می‌دهم:\n«{clip(text, 300)}»",
+                   reply_markup={"inline_keyboard": [[
+                       {"text": "لغو", "callback_data": f"i:unsched:{entry['id']}"}]]})
+
+    def _offer_panel(self, chat_id) -> None:
+        url = self.webapp_url()
+        if not url:
+            self._safe(self.api.send_message, chat_id,
+                       "پنل هنوز آدرس عمومی ندارد (تونل بالا نیامده). چند ثانیه بعد دوباره بزن.")
+            return
+        self._safe(self.api.send_message, chat_id, "📱 پنل سشن‌ها:",
+                   reply_markup={"inline_keyboard": [[{"text": "📱 باز کردن پنل",
+                                                       "web_app": {"url": url}}]]})
 
     def _session_text(self) -> str:
         session = self.selected_session()
@@ -666,17 +1221,23 @@ class InboxBot:
         # The queue belongs to the project you are sending to, which is not
         # necessarily the project the target session happens to run in.
         project = self.active_project() or session.project
-        pending = self.store.list_pending(project) if project else []
-        if not pending and not note.strip():
+        result, handed = self.hub.continue_queue(session, project, note, resend=force,
+                                                 spawn=False)
+        if result is None:
+            pending = self.store.list_pending(project) if project else []
+            if pending:
+                self._safe(
+                    self.api.send_message, chat_id,
+                    f"همه‌ی {fa(len(pending))} پیام صف {project} قبلاً به سشن داده شده‌اند.\n"
+                    "برای دوباره فرستادنشان /continue! بزن، یا بعد از /continue توضیح بنویس.",
+                )
+                return
             self._safe(
                 self.api.send_message, chat_id,
                 f"صف {project or session.name} خالی است؛ چیزی برای تحویل نیست.\n"
                 "یا اول فایل/پیام بفرست، یا بعد از /continue توضیح بنویس.",
             )
             return
-        prompt = build_continue_prompt(pending, note)
-        allow_headless = bool(self.store.config.get("headless", True))
-        result = self.deliver(session, prompt, allow_headless=allow_headless, force=force)
 
         if not result.ok:
             # deliver() speaks English for the terminal; the chat gets Persian.
@@ -687,7 +1248,7 @@ class InboxBot:
             why = FALLBACK_REASONS.get(result.reason, "نشد در ترمینال سشن تایپ کرد")
             self._safe(self.api.send_message, chat_id,
                        f"⚙️ {why}؛ به‌جایش headless اجرا شد "
-                       f"({len(pending)} پیام). نتیجه را همین‌جا می‌فرستم.")
+                       f"({len(handed)} پیام). نتیجه را همین‌جا می‌فرستم.")
             self.spawn_headless(result, chat_id)
             return
         note_mismatch = (
@@ -695,9 +1256,16 @@ class InboxBot:
             "مسیر فایل‌ها مطلق است پس مشکلی نیست، فقط حواست باشد."
             if project and session.project and project != session.project else ""
         )
-        self._safe(self.api.send_message, chat_id,
-                   f"▶️ به سشن {session.name} تحویل شد — {result.detail} "
-                   f"({len(pending)} پیام از صف {project}){note_mismatch}")
+        how = {
+            "channel": "🔌 از کانال inbox رسید — کادر ورودی دست نخورد",
+            "tmux": "⌨️ " + ("پیش‌نویست کنار گذاشته شد و بعدش برمی‌گردد"
+                            if result.reason == "stashed" else "در ترمینالش تایپ شد"),
+        }.get(result.method, result.detail)
+        sent = self._safe(self.api.send_message, chat_id,
+                          f"▶️ به سشن {session.name} تحویل شد — {how} "
+                          f"({len(handed)} پیام از صف {project}){note_mismatch}")
+        if sent and self.monitor:
+            self.monitor.remember_message(sent.get("message_id"), session.session_id)
 
     def spawn_headless(self, delivery, chat_id) -> None:
         """Run a headless continuation off-thread and post the result back."""

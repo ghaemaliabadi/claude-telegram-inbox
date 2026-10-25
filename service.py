@@ -14,23 +14,46 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bot import InboxBot  # noqa: E402
+from control import Hub  # noqa: E402
+from live import Monitor  # noqa: E402
 from store import Store  # noqa: E402
 from telegram_api import TelegramAPI  # noqa: E402
+from webapp import Tunnel, WebApp  # noqa: E402
 
 TOKEN_ENV = "TELEGRAM_INBOX_BOT_TOKEN"
 LOG = logging.getLogger("telegram-inbox.service")
 
 BOT_COMMANDS = [
+    {"command": "panel", "description": "📱 پنل سشن‌ها (مینی‌اپ)"},
+    {"command": "sessions", "description": "همه‌ی سشن‌ها با وضعیت زنده"},
+    {"command": "session", "description": "کارت سشن انتخاب‌شده"},
+    {"command": "continue", "description": "صف را به سشن بده"},
+    {"command": "queue", "description": "فهرست صف با دکمه‌ها"},
     {"command": "projects", "description": "انتخاب پروژه"},
-    {"command": "project", "description": "رفتن مستقیم به یک پروژه"},
+    {"command": "new", "description": "سشن تازه در tmux"},
+    {"command": "stop", "description": "توقف کار فعلی سشن"},
+    {"command": "shot", "description": "اسکرین‌شات ترمینال"},
+    {"command": "diff", "description": "فایل diff تغییرات"},
+    {"command": "watch", "description": "داشبورد زنده روشن/خاموش"},
+    {"command": "autopilot", "description": "خلبان خودکار صف"},
+    {"command": "later", "description": "ارسال زمان‌دار"},
+    {"command": "last", "description": "چند پیام آخر سشن"},
     {"command": "status", "description": "چند پیام در صف است"},
-    {"command": "queue", "description": "فهرست پیام‌های در صف"},
     {"command": "clear", "description": "خالی کردن صف"},
-    {"command": "sessions", "description": "انتخاب سشن کلاد"},
-    {"command": "last", "description": "چند پیام آخر آن سشن"},
-    {"command": "continue", "description": "فایل‌ها را فرستادم، کارت را ادامه بده"},
     {"command": "help", "description": "راهنما"},
 ]
+
+
+def point_menu_button(api, store, url: str) -> None:
+    """The ☰ button next to the text box opens the panel."""
+    button = {"type": "web_app", "text": "پنل", "web_app": {"url": url}}
+    api.set_chat_menu_button(menu_button=button)
+    for chat_id in store.config.get("allowed_user_ids") or []:
+        try:
+            api.set_chat_menu_button(chat_id=chat_id, menu_button=button)
+        except Exception as exc:
+            LOG.info("menu button for %s: %s", chat_id, exc)
+    store.set_state(webapp_url=url)
 
 
 class AlreadyRunning(RuntimeError):
@@ -96,7 +119,26 @@ def main(argv=None) -> int:
                 except Exception as exc:
                     LOG.warning("startup call failed: %s", exc)
 
-            bot = InboxBot(store, api)
+            hub = Hub(store)
+            webapp = WebApp(store, hub, api=api, bot_token=token)
+            monitor = Monitor(store, api, hub, webapp_url=webapp.public_url)
+            webapp.monitor = monitor
+            bot = InboxBot(store, api, hub=hub, webapp_url=webapp.public_url)
+            bot.monitor = monitor
+            hub.on_headless_result = None
+            if (store.config.get("webapp") or {}).get("enabled", True):
+                try:
+                    webapp.start()
+                    configured = (store.config.get("webapp") or {}).get("public_url")
+                    if configured:
+                        point_menu_button(api, store, configured.rstrip("/"))
+                    else:
+                        webapp.tunnel = Tunnel(
+                            webapp.port, on_url=lambda url: point_menu_button(api, store, url))
+                        webapp.tunnel.start()
+                except OSError as exc:
+                    LOG.error("mini app could not start: %s", exc)
+            monitor.start()
             stopping = {"now": False}
 
             def stop(signum, _frame):
