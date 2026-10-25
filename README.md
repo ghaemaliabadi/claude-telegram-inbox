@@ -181,12 +181,22 @@ push, and a composer. Plus the queue (send now, pin to the top, move, delete,
 add), projects (new session, make it the bot's destination), scheduled sends
 and the live settings.
 
-It is served by the poller itself on `127.0.0.1:8790` (`webapp.port`) and
-authenticated with Telegram's signed `initData` against the same allowlist.
-Telegram only opens mini apps over HTTPS, so a Cloudflare quick tunnel is
-started and the menu button is repointed whenever its address changes. For a
-stable address, put the port behind your own reverse proxy and set
-`"webapp": {"public_url": "https://inbox.example.com"}`.
+It is served by the poller itself on `webapp.host`:`webapp.port`
+(`127.0.0.1:8790` by default) and authenticated with Telegram's signed
+`initData` against the same allowlist; outside Telegram there is nothing to
+log in with. Every asset, `telegram-web-app.js` and the fonts included, is
+served from here, and the Content-Security-Policy only lets Telegram frame it.
+
+Telegram only opens mini apps over HTTPS. For a stable address, put the port
+behind your own reverse proxy and set, for example:
+
+```json
+"webapp": {"host": "0.0.0.0", "port": 8790, "public_url": "https://inbox.example.com"}
+```
+
+Until that domain answers `/healthz` with this process's id, a Cloudflare
+quick tunnel stands in (its address changes on every restart); the menu button
+moves to the domain within a minute of it going live, and the tunnel stops.
 
 Same three things from the terminal, if you'd rather:
 
