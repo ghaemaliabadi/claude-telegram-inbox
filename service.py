@@ -129,13 +129,18 @@ def main(argv=None) -> int:
             if (store.config.get("webapp") or {}).get("enabled", True):
                 try:
                     webapp.start()
-                    configured = (store.config.get("webapp") or {}).get("public_url")
-                    if configured:
-                        point_menu_button(api, store, configured.rstrip("/"))
+                    configured = webapp.configured_url()
+                    if configured and webapp.domain_answers():
+                        webapp.domain_ok = True
+                        point_menu_button(api, store, configured)
                     else:
+                        # The tunnel covers the gap until the domain is wired up.
                         webapp.tunnel = Tunnel(
-                            webapp.port, on_url=lambda url: point_menu_button(api, store, url))
+                            webapp.port, on_url=lambda url: webapp.domain_ok
+                            or point_menu_button(api, store, url))
                         webapp.tunnel.start()
+                        if configured:
+                            webapp.watch_domain(lambda url: point_menu_button(api, store, url))
                 except OSError as exc:
                     LOG.error("mini app could not start: %s", exc)
             monitor.start()

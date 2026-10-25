@@ -1,10 +1,11 @@
 """The mini app: a small JSON API plus the static single-page app.
 
-Served from inside the poller process on 127.0.0.1, and reached from Telegram
-through an HTTPS tunnel (Telegram only opens mini apps over HTTPS). Set
-``webapp.public_url`` in config.json when a reverse proxy already gives this
-port a stable domain; otherwise a Cloudflare quick tunnel is started and the
-bot's menu button is pointed at whatever URL it hands out.
+Served from inside the poller process (``webapp.host``/``webapp.port`` in
+config.json, 127.0.0.1:8790 by default) and reached from Telegram over HTTPS,
+which is the only way Telegram opens mini apps. With ``webapp.public_url`` set,
+a reverse proxy is expected to give the port that domain; until the domain
+answers with this process's own /healthz, a Cloudflare quick tunnel stands in
+and the bot's menu button follows whichever URL works.
 
 Authentication is Telegram's own: the app sends the ``initData`` Telegram
 signed for it, we check the HMAC with the bot token and the user against the
@@ -30,9 +31,17 @@ from urllib.parse import parse_qsl, urlparse
 
 LOG = logging.getLogger("telegram-inbox.webapp")
 STATIC = Path(__file__).resolve().parent / "webapp"
+DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 TOKEN_TTL = 12 * 3600
-INIT_DATA_MAX_AGE = 7 * 86400
+INIT_DATA_MAX_AGE = 86400
+LOGIN_FAILURES_PER_MINUTE = 10
+# Only Telegram may frame the panel (web clients); the mobile and desktop apps
+# open it in their own webview. Everything the page loads is served from here.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; "
+       "object-src 'none'; base-uri 'none'; form-action 'none'; "
+       "frame-ancestors https://web.telegram.org https://*.telegram.org")
 CLOUDFLARED = Path.home() / ".claude" / "telegram-inbox" / "bin" / "cloudflared"
 
 
@@ -90,8 +99,12 @@ class WebApp:
         self.bot_token = bot_token
         self.monitor = monitor
         settings = store.config.get("webapp") or {}
+        self.host = str(settings.get("host") or DEFAULT_HOST)
         self.port = int(port or settings.get("port") or DEFAULT_PORT)
         self.tokens: dict[str, tuple[int, float]] = {}
+        self.instance = secrets.token_hex(8)
+        self.domain_ok = False
+        self._failures: list[float] = []
         self.server: ThreadingHTTPServer | None = None
         self.tunnel: Tunnel | None = None
 
@@ -102,24 +115,62 @@ class WebApp:
         class Handler(RequestHandler):
             webapp = app
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self.server = ThreadingHTTPServer((self.host, self.port), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, name="webapp", daemon=True).start()
-        LOG.info("mini app listening on 127.0.0.1:%s", self.port)
+        LOG.info("mini app listening on %s:%s", self.host, self.port)
+
+    def configured_url(self) -> str | None:
+        configured = (self.store.config.get("webapp") or {}).get("public_url")
+        return configured.rstrip("/") if configured else None
 
     def public_url(self) -> str | None:
-        configured = (self.store.config.get("webapp") or {}).get("public_url")
-        if configured:
-            return configured.rstrip("/")
-        return self.tunnel.url if self.tunnel else None
+        configured = self.configured_url()
+        if configured and (self.domain_ok or not self.tunnel):
+            return configured
+        return (self.tunnel.url if self.tunnel else None) or configured
+
+    def domain_answers(self, timeout: float = 8) -> bool:
+        """True when the configured domain reaches *this* process."""
+        url = self.configured_url()
+        if not url:
+            return False
+        try:
+            from urllib.request import Request, urlopen
+            request = Request(f"{url}/healthz", headers={"User-Agent": "telegram-inbox"})
+            with urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode()).get("instance") == self.instance
+        except Exception:
+            return False
+
+    def watch_domain(self, on_ready, interval: float = 60) -> None:
+        """Poll the domain until it answers, then hand over to it for good."""
+        def run():
+            while not self.domain_answers():
+                time.sleep(interval)
+            self.domain_ok = True
+            LOG.info("mini app domain %s is live", self.configured_url())
+            try:
+                on_ready(self.configured_url())
+            except Exception:
+                LOG.exception("switching to the domain failed")
+            if self.tunnel:
+                self.tunnel.stop()
+        threading.Thread(target=run, name="domain-watch", daemon=True).start()
 
     # ---------------------------------------------------------------- auth
     def allowed(self, user_id) -> bool:
         return user_id in (self.store.config.get("allowed_user_ids") or [])
 
     def login(self, init_data: str) -> dict:
+        now = time.time()
+        self._failures = [t for t in self._failures if now - t < 60]
+        if len(self._failures) >= LOGIN_FAILURES_PER_MINUTE:
+            raise ApiError(429, "too many attempts")
         user = check_init_data(init_data, self.bot_token)
         if not user or not self.allowed(user.get("id")):
+            self._failures.append(now)
+            LOG.warning("mini app login refused (user %s)", (user or {}).get("id"))
             raise ApiError(403, "not allowed")
         token = secrets.token_urlsafe(24)
         now = time.time()
@@ -377,6 +428,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -416,7 +468,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         app = self.webapp
         try:
             if url.path == "/healthz":
-                return self._json(200, {"ok": True})
+                return self._json(200, {"ok": True, "instance": app.instance})
             if url.path == "/media":
                 if not app.authorised(self._token(query)):
                     raise ApiError(401, "login first")

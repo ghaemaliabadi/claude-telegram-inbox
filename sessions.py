@@ -95,16 +95,55 @@ def _timestamp(value) -> datetime | None:
         return None
 
 
+def tmux_panes() -> dict[str, int] | None:
+    """pane id -> shell pid on the default tmux server, None when tmux is unreachable."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    panes = {}
+    for line in out.stdout.splitlines():
+        pane, _, pid = line.partition(" ")
+        if pid.isdigit():
+            panes[pane] = int(pid)
+    return panes
+
+
+def _ancestors(pid: int, depth: int = 8) -> set[int]:
+    seen = set()
+    for _ in range(depth):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if pid <= 1:
+            break
+        seen.add(pid)
+    return seen
+
+
 class SessionIndex:
     def __init__(
         self,
         store,
         claude_home: Path | str | None = None,
         alive: Callable[[int], bool] = process_alive,
+        panes: Callable[[], dict[str, int] | None] | None = None,
     ):
         self.store = store
         self.home = Path(claude_home or os.environ.get("CLAUDE_HOME") or DEFAULT_CLAUDE_HOME)
         self.alive = alive
+        # A descriptor's "%N" names a pane on *some* tmux server: a session on a
+        # private socket (tmux -L) would otherwise alias pane %N of the default one.
+        if panes is None and alive is process_alive:
+            panes = tmux_panes
+        self.panes = panes
 
     # ------------------------------------------------------------ discovery
     def live(self) -> list[Session]:
@@ -113,9 +152,14 @@ class SessionIndex:
         found: list[Session] = []
         if not folder.is_dir():
             return found
+        panes = self.panes() if self.panes else None
         for path in folder.glob("*.json"):
             session = self._from_descriptor(path)
             if session:
+                if session.tmux_pane and panes is not None:
+                    shell = panes.get(session.tmux_pane)
+                    if shell is None or shell not in _ancestors(session.pid or 0):
+                        session.tmux_pane = None
                 found.append(session)
         found.sort(key=lambda s: s.updated_at, reverse=True)
         return found

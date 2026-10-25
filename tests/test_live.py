@@ -362,6 +362,47 @@ class TestWebAppApi(HubCase):
         with self.assertRaises(ApiError):
             self.app.media({"m": str(message.message_id), "f": "../../config.json"})
 
+    def test_repeated_bad_logins_are_throttled(self):
+        for _ in range(10):
+            with self.assertRaises(ApiError) as caught:
+                self.app.login(sign_init_data({"id": 424242}, TOKEN))
+            self.assertEqual(caught.exception.status, 403)
+        with self.assertRaises(ApiError) as caught:
+            self.app.login(sign_init_data({"id": ALLOWED}, TOKEN))
+        self.assertEqual(caught.exception.status, 429)
+
+    def test_the_tunnel_stands_in_until_the_domain_answers(self):
+        self.store.set_config(webapp={"public_url": "https://panel.example/"})
+        self.app.tunnel = type("T", (), {"url": "https://x.trycloudflare.com"})()
+        self.assertEqual(self.app.public_url(), "https://x.trycloudflare.com")
+        self.app.domain_ok = True
+        self.assertEqual(self.app.public_url(), "https://panel.example")
+
+    def test_served_over_http_with_a_strict_policy(self):
+        import threading
+        from urllib.request import urlopen
+        self.store.set_config(webapp={"host": "127.0.0.1"})
+        app = WebApp(self.store, self.hub, bot_token=TOKEN, port=0)
+        from http.server import ThreadingHTTPServer
+        from webapp import RequestHandler
+
+        class Handler(RequestHandler):
+            webapp = app
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            with urlopen(base + "/healthz") as response:
+                self.assertIn(app.instance, response.read().decode())
+                self.assertIn("frame-ancestors", response.headers["Content-Security-Policy"])
+            with urlopen(base + "/") as response:
+                page = response.read().decode()
+            self.assertNotIn("https://", page.split("<body>")[0])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 class TestLater(unittest.TestCase):
     def test_relative_and_clock_times(self):

@@ -97,6 +97,16 @@ class TestLiveSessions(SessionTestCase):
         self.descriptor(111, "aaa", self.workspace / "Alpha", "alpha-1", pane="%9")
         self.assertEqual(self.index().live()[0].tmux_pane, "%9")
 
+    def test_a_pane_on_another_tmux_server_is_not_ours(self):
+        import os
+        me = os.getpid()
+        self.descriptor(me, "aaa", self.workspace / "Alpha", "mine", pane="%9")
+        index = SessionIndex(self.store, claude_home=self.home, alive=lambda pid: True,
+                             panes=lambda: {"%9": 999999})
+        self.assertIsNone(index.live()[0].tmux_pane)
+        index.panes = lambda: {"%9": os.getppid()}
+        self.assertEqual(index.live()[0].tmux_pane, "%9")
+
     def test_a_session_without_tmux_has_no_pane(self):
         self.descriptor(111, "aaa", self.workspace / "Alpha", "alpha-1")
         (self.home / "sessions" / "111.json").write_text(json.dumps(
