@@ -185,6 +185,16 @@ class Store:
         found.pop(HOLDING, None)
         return found
 
+    def projects_by_age(self) -> list[str]:
+        """Project names, least recently modified folder first, ties by name."""
+        def key(item):
+            try:
+                mtime = Path(item[1]).stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            return mtime, item[0].lower()
+        return [name for name, _ in sorted(self.projects().items(), key=key)]
+
     def add_project(self, name: str, path: Path | str) -> None:
         registry = dict(self.config.get("projects", {}))
         registry[name] = str(Path(path).resolve())

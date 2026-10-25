@@ -542,7 +542,8 @@ class InboxBot:
         self.store.set_state(sticky_project=project, sticky_until=self.now() + window)
 
     def _project_keyboard(self) -> dict:
-        names = sorted(self.store.projects())
+        # newest folders sit at the bottom, closest to the thumb
+        names = self.store.projects_by_age()
         buttons = [{"text": name, "callback_data": f"p:{name}"} for name in names]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         return {"inline_keyboard": rows or [[]]}

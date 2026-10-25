@@ -1,5 +1,6 @@
 """Tests for the on-disk inbox store."""
 import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -52,6 +53,19 @@ class TestProjectDiscovery(StoreTestCase):
         self.store.add_project("Gamma", other)
         self.assertIn("Gamma", self.store.projects())
         self.assertEqual(self.store.projects()["Gamma"], str(other))
+
+
+class TestProjectOrder(StoreTestCase):
+    def test_least_recently_modified_folder_comes_first(self):
+        os.utime(self.workspace / "AlphaSite", (2000, 2000))
+        os.utime(self.workspace / "BetaShop", (1000, 1000))
+        self.assertEqual(self.store.projects_by_age(), ["BetaShop", "AlphaSite"])
+
+    def test_folders_of_the_same_age_go_alphabetically(self):
+        (self.workspace / "alpha2").mkdir()
+        for name in ("BetaShop", "AlphaSite", "alpha2"):
+            os.utime(self.workspace / name, (1000, 1000))
+        self.assertEqual(self.store.projects_by_age(), ["alpha2", "AlphaSite", "BetaShop"])
 
 
 class TestSaving(StoreTestCase):
