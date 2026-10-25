@@ -591,8 +591,7 @@
       <span class="state">${icon("branch")}<span class="ltr">${esc(g.branch || "—")}</span></span>
       <span class="ltr num" style="font-weight:700"><span style="color:var(--ok)">+${g.insertions || 0}</span> <span style="color:var(--danger)">−${g.deletions || 0}</span></span></div>
       <div style="display:flex;gap:8px;margin-top:12px">
-        <button class="btn" style="height:42px;font-size:14.5px" data-act="commit" data-id="${esc(s.id)}" ${d.text.trim() ? "" : "disabled"}>${icon("commit")}کامیت و پوش</button>
-        <button class="btn ghost" style="height:42px;font-size:14.5px;width:auto;padding:0 16px" data-act="difffile" data-id="${esc(s.id)}" ${d.text.trim() ? "" : "disabled"}>${icon("file")}فایل</button>
+        <button class="btn ghost" style="height:42px;font-size:14.5px" data-act="difffile" data-id="${esc(s.id)}" ${d.text.trim() ? "" : "disabled"}>${icon("file")}فایل diff به تلگرام</button>
         <button class="btn ghost" style="height:42px;width:46px;padding:0" data-act="reload-diff" aria-label="تازه کردن">${icon("refresh")}</button>
       </div></div>`;
     if (!d.text.trim()) return head + emptyState("check", "تغییری نیست", "working tree تمیز است.");
@@ -896,11 +895,6 @@
       case "shot": closeSheet(); await sessionAction(id, "shot", null, "اسکرین‌شات به تلگرام رفت"); break;
       case "difffile": closeSheet(); await sessionAction(id, "difffile", null, "فایل diff به تلگرام رفت"); break;
       case "reload-diff": S.diff = null; render(); loadDiff(); break;
-      case "commit": {
-        closeSheet();
-        if (await confirmBox("به سشن بگویم تغییرات را کامیت و پوش کند؟")) await sessionAction(id, "commit", null, "به سشن گفتم کامیت و پوش کند");
-        break;
-      }
       case "watch": { closeSheet(); const s = findSession(id); await sessionAction(id, "watch", !(s && s.watched), s && s.watched ? "دیگر دنبالش نمی‌کنم" : "داشبورد زنده و اعلان روشن شد"); break; }
       case "pilot": { closeSheet(); const s = findSession(id); await sessionAction(id, "pilot", !(s && s.autopilot), s && s.autopilot ? "خلبان خودکار خاموش شد" : "خلبان خودکار روشن شد"); break; }
       case "model": choiceSheet("مدل", "", [["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["fable", "Fable"]], (m) => sessionAction(id, "model", m, `مدل ← ${m}`)); break;

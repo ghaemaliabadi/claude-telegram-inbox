@@ -404,7 +404,7 @@ class TestSessionCard(BotSessionTestCase):
         self.command("/session")
         self.tap("x:more:aaaa-111")
         markup = self.api.edited[-1]["reply_markup"]
-        for action in ("compact", "commit", "diff", "model", "watch", "pilot", "close", "last"):
+        for action in ("compact", "diff", "model", "watch", "pilot", "close", "last"):
             self.assertIn(f"x:{action}:aaaa-111", self.actions(markup))
         self.tap("x:less:aaaa-111")
         self.assertIn("x:more:aaaa-111", self.actions(self.api.edited[-1]["reply_markup"]))

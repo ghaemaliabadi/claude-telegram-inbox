@@ -364,13 +364,6 @@ class WebApp:
         if action == "select":
             self.store.set_state(selected_session=session.session_id)
             return {"ok": True}
-        if action == "commit":
-            result = hub.deliver(
-                session,
-                "تغییرات فعلی را طبق قوانین همین پروژه کامیت و پوش کن (پیام کامیت انگلیسی). "
-                "اگر چیزی نباید کامیت شود یا تستی شکسته است، اول بگو.",
-                meta={"kind": "commit"}, on_result=self._notify_headless(session))
-            return self._delivery(result)
         if action in ("shot", "difffile"):
             if not self.api or not self.chat_id():
                 raise ApiError(400, "no chat")

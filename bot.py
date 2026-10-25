@@ -892,7 +892,6 @@ class InboxBot:
                      {"text": "📸 ترمینال", "callback_data": f"x:shot:{ref}"},
                      {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"}])
         rows.append([{"text": "📄 diff", "callback_data": f"x:diff:{ref}"},
-                     {"text": "🚀 کامیت", "callback_data": f"x:commit:{ref}"},
                      {"text": "🧠 مدل", "callback_data": f"x:model:{ref}"}])
         rows.append([{"text": "👁 " + ("دنبال: روشن" if watched else "دنبال: خاموش"),
                       "callback_data": f"x:watch:{ref}"},
@@ -978,16 +977,6 @@ class InboxBot:
             caption = (f"📄 {session.project} · {git.get('branch', '')} · "
                        f"+{git.get('insertions', 0)} −{git.get('deletions', 0)}")
             self._safe(self.api.send_document, chat_id, path, caption=caption)
-        elif action == "commit":
-            result = self.hub.deliver(
-                session,
-                "تغییرات فعلی را طبق قوانین همین پروژه کامیت و پوش کن (پیام کامیت انگلیسی). "
-                "اگر چیزی نباید کامیت شود یا تستی شکسته است، اول بگو.",
-                meta={"kind": "commit"}, spawn=False)
-            if result.ok and result.method == "headless":
-                self.spawn_headless(result, chat_id)
-            answer("🚀 به سشن گفتم کامیت و پوش کند" if result.ok else "نشد: " + result.detail,
-                   alert=not result.ok)
         elif action == "last":
             answer()
             self.store.set_state(selected_session=session.session_id)

@@ -157,7 +157,7 @@ settings):
 - **done card** — when the turn ends, Claude's answer is streamed in as a draft
   bubble (`sendMessageDraft`), then a card that does ping, with a 🎉 effect:
   duration, files changed, git diffstat and unpushed commits, the answer, and
-  buttons for diff, commit & push, terminal and history;
+  buttons for diff, terminal and history (sessions commit and push on their own);
 - **questions** — an `AskUserQuestion` arrives with one button per option, and
   tapping one answers it in the session;
 - **autopilot** — per project: whenever its session goes idle, the next queued
@@ -176,8 +176,8 @@ Voice notes are transcribed on arrival (Groq Whisper, through the skill's
 The ☰ button next to the text box opens a full panel: every session with live
 status, and for each one its activity (todos, tools, Claude's words), the
 conversation, a **live terminal** with a key pad (Esc, arrows, Enter, Tab,
-digits, ^C) for answering dialogs from the phone, the git diff with commit &
-push, and a composer. Plus the queue (send now, pin to the top, move, delete,
+digits, ^C) for answering dialogs from the phone, the git diff (also sent to
+Telegram as a file), and a composer. Plus the queue (send now, pin to the top, move, delete,
 add), projects (new session, make it the bot's destination), scheduled sends
 and the live settings.
 

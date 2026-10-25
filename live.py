@@ -8,7 +8,7 @@ are *watching* (any session you handed work to, or toggled with 👁):
   editing it in place (edits never ping your phone);
 * when the turn ends, streams Claude's final answer as a draft bubble and then
   sends a "done" card that *does* ping: duration, files changed, git diffstat,
-  the answer in an expandable quote, and buttons for diff / commit / terminal;
+  the answer in an expandable quote, and buttons for diff / terminal;
 * when Claude asks a multiple-choice question, sends it with one button per
   option;
 * runs the autopilot (feed the next queued item to an idle session) and fires
@@ -198,12 +198,11 @@ class Monitor:
         panel = [{"text": "📱 Panel", "web_app": {"url": f"{url}/?s={session.session_id}"}}] \
             if url else []
         if done:
-            return {"inline_keyboard": [
-                [{"text": "🚀 کامیت و پوش", "callback_data": f"x:commit:{ref}", "style": "success"},
-                 {"text": "📄 diff", "callback_data": f"x:diff:{ref}"}],
-                [{"text": "📸", "callback_data": f"x:shot:{ref}"},
-                 {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"}] + panel,
-            ]}
+            return {"inline_keyboard": [[
+                {"text": "📄 diff", "callback_data": f"x:diff:{ref}"},
+                {"text": "📸", "callback_data": f"x:shot:{ref}"},
+                {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"},
+            ] + panel]}
         return {"inline_keyboard": [[
             {"text": "⏸ توقف", "callback_data": f"x:stop:{ref}", "style": "danger"},
             {"text": "📸", "callback_data": f"x:shot:{ref}"},
