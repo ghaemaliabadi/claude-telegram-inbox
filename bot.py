@@ -60,11 +60,11 @@ HELP = (
     "/shot — اسکرین‌شات ترمینال\n"
     "/diff — فایل diff تغییرات\n"
     "/model opus|sonnet|haiku — عوض کردن مدل\n"
-    "/compact — فشرده کردن کانتکست\n"
+    "/compact — فشرده کردن کانتکست (اول تأیید می‌گیرد)\n"
     "/watch — داشبورد زنده و اعلان پایان کار برای این سشن (روشن/خاموش)\n"
     "/autopilot — هر وقت سشن بیکار شد، پیام بعدی صف را خودش بدهد\n"
     "/later 21:30 متن  یا  /later 2h متن — ارسال زمان‌دار\n"
-    "/panel — باز کردن پنل (مینی‌اپ)\n\n"
+    "/panel — باز کردن Panel (مینی‌اپ)\n\n"
     "💡 روی داشبورد یا کارت «تمام شد» هر سشن ریپلای کنی، مستقیم به همان سشن می‌رود.\n"
     "/help — همین راهنما"
 )
@@ -821,7 +821,7 @@ class InboxBot:
             lines.append(f"<i>+ {fa(closed)} سشن بسته (دکمه‌ها)</i>")
         url = self.webapp_url()
         if url:
-            buttons.append([{"text": "📱 همه در پنل", "web_app": {"url": url}}])
+            buttons.append([{"text": "📱 Panel", "web_app": {"url": url}}])
         self._safe(self.api.send_message, chat_id, "\n".join(lines),
                    reply_markup={"inline_keyboard": buttons}, parse_mode="HTML")
 
@@ -859,52 +859,55 @@ class InboxBot:
             lines.append(f"📝 <i>{esc(one_line(act['recap'], 300))}</i>")
         return "\n".join(lines)
 
-    def card_keyboard(self, session) -> dict:
+    def card_keyboard(self, session, more: bool = False) -> dict:
+        """A short keyboard by default; ⋯ opens the rest in place."""
         ref = session.session_id[:8]
-        info_watch = session.session_id in (self.store.state.get("watched") or [])
+        url = self.webapp_url()
+        panel = ({"text": "📱 Panel", "web_app": {"url": f"{url}/?s={session.session_id}"}}
+                 if url else None)
+        if not session.live:
+            rows = [[{"text": "▶️ باز کردن زنده در tmux", "callback_data": f"x:resume:{ref}",
+                      "style": "primary"},
+                     {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"}]]
+            if panel:
+                rows.append([panel])
+            return {"inline_keyboard": rows}
+
+        queued = len(self.store.list_pending(session.project)) if session.project else 0
+        rows = []
+        if queued:
+            rows.append([{"text": f"▶️ {fa(queued)} پیام صف را بده", "callback_data": f"x:cont:{ref}",
+                          "style": "primary"}])
+        if not more:
+            rows.append([{"text": "⏸ توقف", "callback_data": f"x:stop:{ref}"},
+                         {"text": "📸 ترمینال", "callback_data": f"x:shot:{ref}"}])
+            rows.append(([panel] if panel else [])
+                        + [{"text": "⋯ بیشتر", "callback_data": f"x:more:{ref}"}])
+            return {"inline_keyboard": rows}
+
+        watched = session.session_id in (self.store.state.get("watched") or [])
         pilot = (self.store.state.get("autopilot") or {}).get(session.project or "") == \
             session.session_id
-        rows = []
-        if session.live:
-            rows.append([
-                {"text": "▶️ ادامه با صف", "callback_data": f"x:cont:{ref}", "style": "primary"},
-                {"text": "⏸ توقف", "callback_data": f"x:stop:{ref}"},
-            ])
-            rows.append([
-                {"text": "📸 ترمینال", "callback_data": f"x:shot:{ref}"},
-                {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"},
-                {"text": "📄 diff", "callback_data": f"x:diff:{ref}"},
-            ])
-            rows.append([
-                {"text": ("👁 دنبال می‌کنم" if info_watch else "👁 دنبال کن"),
-                 "callback_data": f"x:watch:{ref}"},
-                {"text": ("🤖 خلبان: روشن" if pilot else "🤖 خلبان: خاموش"),
-                 "callback_data": f"x:pilot:{ref}"},
-            ])
-            rows.append([
-                {"text": "🧠 مدل", "callback_data": f"x:model:{ref}"},
-                {"text": "🗜 compact", "callback_data": f"x:compact:{ref}"},
-                {"text": "🚀 کامیت", "callback_data": f"x:commit:{ref}"},
-            ])
-            extra = []
-            if not self.hub.has_channel(session) and session.tmux_pane:
-                extra.append({"text": "🔌 روشن کردن کانال", "callback_data": f"x:chan:{ref}"})
-            extra.append({"text": "⏹ بستن", "callback_data": f"x:close:{ref}", "style": "danger"})
-            rows.append(extra)
-        else:
-            rows.append([
-                {"text": "▶️ باز کردن زنده در tmux", "callback_data": f"x:resume:{ref}",
-                 "style": "primary"},
-                {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"},
-            ])
-        url = self.webapp_url()
-        if url:
-            rows.append([{"text": "📱 باز کردن در پنل",
-                          "web_app": {"url": f"{url}/?s={session.session_id}"}}])
+        rows.append([{"text": "⏸ توقف", "callback_data": f"x:stop:{ref}"},
+                     {"text": "📸 ترمینال", "callback_data": f"x:shot:{ref}"},
+                     {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"}])
+        rows.append([{"text": "📄 diff", "callback_data": f"x:diff:{ref}"},
+                     {"text": "🚀 کامیت", "callback_data": f"x:commit:{ref}"},
+                     {"text": "🧠 مدل", "callback_data": f"x:model:{ref}"}])
+        rows.append([{"text": "👁 " + ("دنبال: روشن" if watched else "دنبال: خاموش"),
+                      "callback_data": f"x:watch:{ref}"},
+                     {"text": "🤖 " + ("خلبان: روشن" if pilot else "خلبان: خاموش"),
+                      "callback_data": f"x:pilot:{ref}"}])
+        rows.append([{"text": "🗜 compact", "callback_data": f"x:compact:{ref}"}]
+                    + ([{"text": "🔌 کانال", "callback_data": f"x:chan:{ref}"}]
+                       if not self.hub.has_channel(session) and session.tmux_pane else [])
+                    + [{"text": "⏹ بستن", "callback_data": f"x:close:{ref}", "style": "danger"}])
+        rows.append(([panel] if panel else [])
+                    + [{"text": "‹ کمتر", "callback_data": f"x:less:{ref}"}])
         return {"inline_keyboard": rows}
 
-    def _send_card(self, chat_id, session, edit_id=None) -> None:
-        text, markup = self.card_text(session), self.card_keyboard(session)
+    def _send_card(self, chat_id, session, edit_id=None, more=False) -> None:
+        text, markup = self.card_text(session), self.card_keyboard(session, more)
         if edit_id:
             try:
                 self.api.edit_message_text(chat_id, edit_id, text, reply_markup=markup,
@@ -998,7 +1001,7 @@ class InboxBot:
             self.hub.watch(session.session_id, on)
             answer("👁 داشبورد زنده و اعلان پایان روشن شد" if on else "👁 دیگر دنبالش نمی‌کنم")
             if prompt_id and query:
-                self._send_card(chat_id, session, edit_id=prompt_id)
+                self._send_card(chat_id, session, edit_id=prompt_id, more=True)
         elif action == "pilot":
             if not session.project:
                 answer("این سشن پروژه‌ی مشخصی ندارد", alert=True)
@@ -1010,15 +1013,41 @@ class InboxBot:
             answer(f"🤖 خلبان خودکار {'روشن' if on else 'خاموش'} شد — صف {session.project}"
                    + (" هر بار که بیکار شد، پیام بعدی را می‌گیرد" if on else ""), alert=on)
             if prompt_id and query:
-                self._send_card(chat_id, session, edit_id=prompt_id)
+                self._send_card(chat_id, session, edit_id=prompt_id, more=True)
         elif action == "model":
             answer()
             self._safe(self.api.send_message, chat_id, f"🧠 مدل {session.name}؟",
                        reply_markup=self._model_keyboard(session))
+        elif action in ("more", "less"):
+            answer()
+            if prompt_id and query:
+                self._safe(self.api.edit_message_reply_markup, chat_id, prompt_id,
+                           self.card_keyboard(session, more=action == "more"))
         elif action == "compact":
+            # compacting throws away the detail of the conversation: always ask first
+            answer()
+            ref = session.session_id[:8]
+            self._safe(self.api.send_message, chat_id,
+                       f"🗜 کانتکست <b>{esc(session.name)}</b> فشرده شود؟\n"
+                       "<i>جزئیات گفتگو به یک خلاصه تبدیل می‌شود و برنمی‌گردد.</i>",
+                       parse_mode="HTML",
+                       reply_markup={"inline_keyboard": [[
+                           {"text": "🗜 بله، compact کن", "callback_data": f"x:compactok:{ref}",
+                            "style": "danger"},
+                           {"text": "نه", "callback_data": f"x:compactno:{ref}"}]]})
+        elif action == "compactok":
             result = self.hub.slash(session, "/compact")
             answer("🗜 compact شروع شد" if result.ok else "نشد: " + result.detail,
                    alert=not result.ok)
+            if prompt_id and query:
+                self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                           f"🗜 compact {session.name} شروع شد." if result.ok
+                           else f"⚠️ compact نشد: {result.detail}")
+        elif action == "compactno":
+            answer("باشد")
+            if prompt_id and query:
+                self._safe(self.api.edit_message_text, chat_id, prompt_id,
+                           "🗜 compact لغو شد؛ کانتکست دست نخورد.")
         elif action == "cont":
             answer()
             self.store.set_state(selected_session=session.session_id)
@@ -1176,7 +1205,7 @@ class InboxBot:
                        "پنل هنوز آدرس عمومی ندارد (تونل بالا نیامده). چند ثانیه بعد دوباره بزن.")
             return
         self._safe(self.api.send_message, chat_id, "📱 پنل سشن‌ها:",
-                   reply_markup={"inline_keyboard": [[{"text": "📱 باز کردن پنل",
+                   reply_markup={"inline_keyboard": [[{"text": "📱 Panel",
                                                        "web_app": {"url": url}}]]})
 
     def _session_text(self) -> str:

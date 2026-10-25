@@ -279,13 +279,13 @@ Tell Claude to use it whenever it makes something you'd want to look at.
 | `/clear` | archive the whole queue, after a confirmation |
 | `/panel` | open the mini app |
 | `/sessions` | every session with live status; tap one for its card |
-| `/session` | the selected session's card — every action as a button |
+| `/session` | the selected session's card — stop, terminal and Panel up front, every other action behind ⋯ |
 | `/new [project]` | a fresh session in tmux, with the channel |
 | `/last [n]` | recent messages from it |
 | `/continue [note]` | hand it what is new in the queue |
 | `/continue! [note]` | hand it the whole queue again, typing even into an unclear pane |
 | `/stop`, `/shot`, `/diff` | Esc, a terminal screenshot, the diff as a file |
-| `/model`, `/compact` | switch model, compact the context |
+| `/model`, `/compact` | switch model, compact the context (compact always asks for a yes first) |
 | `/watch`, `/autopilot` | live dashboard on/off, autopilot on/off |
 | `/later <time> <text>` | send it later (`21:30` or `45m`/`2h`) |
 | `/help` | all of the above |

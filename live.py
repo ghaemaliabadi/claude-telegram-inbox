@@ -194,27 +194,21 @@ class Monitor:
 
     def _keyboard(self, session, done: bool = False) -> dict:
         ref = short_ref(session.session_id)
-        rows = []
-        if done:
-            rows.append([
-                {"text": "📄 diff", "callback_data": f"x:diff:{ref}"},
-                {"text": "🚀 کامیت و پوش", "callback_data": f"x:commit:{ref}", "style": "success"},
-            ])
-            rows.append([
-                {"text": "📸 ترمینال", "callback_data": f"x:shot:{ref}"},
-                {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"},
-            ])
-        else:
-            rows.append([
-                {"text": "⏸ توقف", "callback_data": f"x:stop:{ref}", "style": "danger"},
-                {"text": "📸 ترمینال", "callback_data": f"x:shot:{ref}"},
-                {"text": "🔄", "callback_data": f"x:refresh:{ref}"},
-            ])
         url = self.webapp_url()
-        if url:
-            rows.append([{"text": "📱 باز کردن در پنل",
-                          "web_app": {"url": f"{url}/?s={session.session_id}"}}])
-        return {"inline_keyboard": rows}
+        panel = [{"text": "📱 Panel", "web_app": {"url": f"{url}/?s={session.session_id}"}}] \
+            if url else []
+        if done:
+            return {"inline_keyboard": [
+                [{"text": "🚀 کامیت و پوش", "callback_data": f"x:commit:{ref}", "style": "success"},
+                 {"text": "📄 diff", "callback_data": f"x:diff:{ref}"}],
+                [{"text": "📸", "callback_data": f"x:shot:{ref}"},
+                 {"text": "📜 تاریخچه", "callback_data": f"x:last:{ref}"}] + panel,
+            ]}
+        return {"inline_keyboard": [[
+            {"text": "⏸ توقف", "callback_data": f"x:stop:{ref}", "style": "danger"},
+            {"text": "📸", "callback_data": f"x:shot:{ref}"},
+            {"text": "🔄", "callback_data": f"x:refresh:{ref}"},
+        ] + panel]}
 
     def render_dashboard(self, session, act, status: str) -> str:
         icon = STATUS_ICON.get(status, "🟢")

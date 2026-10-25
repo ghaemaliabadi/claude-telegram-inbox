@@ -331,6 +331,9 @@ class WebApp:
             keys = value if isinstance(value, list) else [value]
             return {"ok": hub.press(session, [str(k) for k in keys])}
         if action == "compact":
+            # the panel confirms first; a bare call is refused so nothing compacts by accident
+            if value != "confirmed":
+                raise ApiError(400, "compact needs confirmation")
             return self._delivery(hub.slash(session, "/compact"))
         if action == "clear":
             return self._delivery(hub.slash(session, "/clear"))

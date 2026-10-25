@@ -379,3 +379,47 @@ class TestContinueCommand(BotSessionTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSessionCard(BotSessionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.slashed = []
+        self.bot.hub.slash = lambda session, command: (
+            self.slashed.append((session.session_id, command)) or Delivery(True, "channel"))
+
+    def actions(self, markup):
+        return [b.get("callback_data") for row in markup["inline_keyboard"] for b in row]
+
+    def test_the_card_starts_short_with_a_more_button(self):
+        self.store.set_state(selected_session="aaaa-1111")
+        self.command("/session")
+        actions = self.actions(self.api.sent[-1]["reply_markup"])
+        self.assertIn("x:more:aaaa-111", actions)
+        self.assertNotIn("x:compact:aaaa-111", actions)
+        self.assertLessEqual(len(self.api.sent[-1]["reply_markup"]["inline_keyboard"]), 3)
+
+    def test_more_opens_every_action_in_place_and_less_folds_it(self):
+        self.store.set_state(selected_session="aaaa-1111")
+        self.command("/session")
+        self.tap("x:more:aaaa-111")
+        markup = self.api.edited[-1]["reply_markup"]
+        for action in ("compact", "commit", "diff", "model", "watch", "pilot", "close", "last"):
+            self.assertIn(f"x:{action}:aaaa-111", self.actions(markup))
+        self.tap("x:less:aaaa-111")
+        self.assertIn("x:more:aaaa-111", self.actions(self.api.edited[-1]["reply_markup"]))
+
+    def test_compact_asks_before_doing_anything(self):
+        self.store.set_state(selected_session="aaaa-1111")
+        self.command("/compact")
+        self.assertEqual(self.slashed, [])
+        self.assertIn("x:compactok:aaaa-111", self.actions(self.api.sent[-1]["reply_markup"]))
+
+    def test_confirming_compacts_and_declining_does_not(self):
+        self.store.set_state(selected_session="aaaa-1111")
+        self.command("/compact")
+        self.tap("x:compactno:aaaa-111")
+        self.assertEqual(self.slashed, [])
+        self.command("/compact")
+        self.tap("x:compactok:aaaa-111")
+        self.assertEqual(self.slashed, [("aaaa-1111", "/compact")])

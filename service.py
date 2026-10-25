@@ -24,7 +24,7 @@ TOKEN_ENV = "TELEGRAM_INBOX_BOT_TOKEN"
 LOG = logging.getLogger("telegram-inbox.service")
 
 BOT_COMMANDS = [
-    {"command": "panel", "description": "📱 پنل سشن‌ها (مینی‌اپ)"},
+    {"command": "panel", "description": "📱 Panel — مینی‌اپ سشن‌ها"},
     {"command": "sessions", "description": "همه‌ی سشن‌ها با وضعیت زنده"},
     {"command": "session", "description": "کارت سشن انتخاب‌شده"},
     {"command": "continue", "description": "صف را به سشن بده"},
@@ -46,7 +46,7 @@ BOT_COMMANDS = [
 
 def point_menu_button(api, store, url: str) -> None:
     """The ☰ button next to the text box opens the panel."""
-    button = {"type": "web_app", "text": "پنل", "web_app": {"url": url}}
+    button = {"type": "web_app", "text": "Panel", "web_app": {"url": url}}
     api.set_chat_menu_button(menu_button=button)
     for chat_id in store.config.get("allowed_user_ids") or []:
         try:

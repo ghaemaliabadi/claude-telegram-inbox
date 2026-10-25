@@ -150,7 +150,9 @@
     try { if (at("6.1")) { tg.setHeaderColor("secondary_bg_color"); tg.setBackgroundColor("secondary_bg_color"); } } catch (e) {}
     try { if (at("7.10")) tg.setBottomBarColor("secondary_bg_color"); } catch (e) {}
     try { tg.BackButton.onClick(back); } catch (e) {}
-    try { tg.onEvent("themeChanged", () => render()); } catch (e) {}
+    const scheme = () => document.documentElement.classList.toggle("tg-dark", tg.colorScheme === "dark");
+    scheme();
+    try { tg.onEvent("themeChanged", () => { scheme(); lastRenderKey = ""; render(); }); } catch (e) {}
   }
   function syncBack() {
     if (!tg || !tg.BackButton) return;
@@ -224,7 +226,10 @@
     }
     const quick = fresh.querySelector("[data-region=quick]");
     const oldQuick = old.querySelector("[data-region=quick]");
-    if (quick && oldQuick && quick.innerHTML !== oldQuick.innerHTML) oldQuick.innerHTML = quick.innerHTML;
+    if (quick && oldQuick && (quick.innerHTML !== oldQuick.innerHTML || quick.className !== oldQuick.className)) {
+      oldQuick.innerHTML = quick.innerHTML;
+      oldQuick.className = quick.className;
+    }
   }
 
   function afterMount() {
@@ -258,7 +263,7 @@
     const asking = o ? o.sessions.filter((s) => s.status === "asking").length : 0;
     const queued = o ? o.projects.reduce((a, p) => a + (p.queue || 0), 0) : 0;
     const tab = (name, ic, label, badge = "") =>
-      `<button data-act="tab" data-tab="${name}" class="${S.tab === name ? "on" : ""}">${icon(ic)}<span>${label}</span>${badge}</button>`;
+      `<button data-act="tab" data-tab="${name}" class="${S.tab === name ? "on" : ""}"><span class="ic">${icon(ic)}${badge}</span><span>${label}</span></button>`;
     return `<section class="screen" data-key="t:${S.tab}">
       <div class="scroll" data-scroll="tab-${S.tab}"><div class="pad" data-region="body">${body}</div></div>
       <nav class="tabbar" data-region="tabbar">
@@ -290,7 +295,7 @@
       : `<span>${esc(ago(s.live ? s.updated_at : s.updated_at))}</span>`;
     const meta = [s.project || "", a.model ? modelLabel(a.model) : ""].filter(Boolean).join(" · ");
     return `<button class="row session-row" data-act="open" data-id="${esc(s.id)}">
-      <span class="dot ${st.cls}"></span>
+      ${avatar(s, st)}
       <div class="body">
         <div class="title"><span class="name">${esc(s.name)}</span>${s.channel ? `<span class="chev" title="channel">${icon("plug", "sm")}</span>` : ""}</div>
         <div class="meta">${esc(meta)}</div>
@@ -298,6 +303,19 @@
       </div>
       <div class="end">${pills.join("")}${end}</div>
     </button>`;
+  }
+
+  /* Two letters of the project (or the session name) on a soft tile; the
+     corner dot speaks the status, and a working session's tile glows. */
+  function avatar(s, st) {
+    const base = String(s.project || s.name || "?").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const words = base.split(" ").filter((w) => /\p{L}/u.test(w));
+    const caps = base.match(/\p{Lu}/gu) || [];
+    let mono = caps.length >= 2 ? caps[0] + caps[1] : words.length > 1 ? words[0][0] + words[1][0] : base.slice(0, 2);
+    mono = mono.charAt(0).toUpperCase() + mono.slice(1).toLowerCase();
+    let h = 0;
+    for (const c of String(s.project || s.name || "")) h = (h * 31 + c.codePointAt(0)) % 360;
+    return `<span class="avatar ${st.cls}" style="--h:${h}"><b>${esc(mono)}</b><span class="dot ${st.cls}"></span></span>`;
   }
 
   function sessionsTab(o) {
@@ -480,7 +498,7 @@
     else stateLine = "";
     const prompt = a.prompt ? `<div class="prompt" data-act="toggle-prompt"><div class="via">${icon(a.prompt_via === "channel" ? "plug" : "chat", "sm")}${a.prompt_via === "channel" ? "از تلگرام" : "آخرین درخواست"}</div><div class="clamp" dir="auto">${rich(a.prompt)}</div></div>` : "";
     const compact = ["terminal", "diff"].includes((current() || {}).view);
-    return `<div class="hero ${compact ? "compact" : ""}">
+    return `<div class="hero ${st.cls} ${compact ? "compact" : ""}">
       <div class="hero-top"><span class="state"><span class="dot ${st.cls}"></span>${st.word}</span>${stateLine}</div>
       <div class="stats">
         <div class="stat"><div class="k">مدل</div><div class="v">${esc(modelLabel(a.model))}</div></div>
@@ -598,11 +616,8 @@
     const quick = [];
     if (fresh) quick.push(`<button class="primary" data-act="continue" data-id="${esc(s.id)}">${icon("play")}${fa(fresh)} پیام صف</button>`);
     if (s.status === "busy" || s.status === "asking") quick.push(`<button data-act="stop" data-id="${esc(s.id)}">${icon("stop")}توقف</button>`);
-    quick.push(`<button data-act="later" data-id="${esc(s.id)}">${icon("clock")}بعداً بفرست</button>`);
-    quick.push(`<button data-act="model" data-id="${esc(s.id)}">${icon("cpu")}مدل</button>`);
-    quick.push(`<button data-act="compact" data-id="${esc(s.id)}">${icon("shrink")}compact</button>`);
     return `<div class="composer">
-      <div class="quick" data-region="quick">${quick.join("")}</div>
+      <div class="quick ${quick.length ? "" : "empty"}" data-region="quick">${quick.join("")}</div>
       <div class="line" data-region="composer">
         <textarea rows="1" dir="auto" placeholder="${s.channel ? "بنویس… مستقیم به سشن می‌رود" : "بنویس… در ترمینالش تایپ می‌شود"}" enterkeyhint="send"></textarea>
         <button class="send" data-act="send" data-id="${esc(s.id)}" disabled aria-label="ارسال">${icon("send")}</button>
@@ -715,30 +730,35 @@
     const s = S.session[id] || (S.overview && S.overview.sessions.find((x) => x.id === id));
     if (!s) return;
     const d = `data-id="${esc(id)}"`;
-    const groups = [];
+    let body;
     if (s.live) {
-      groups.push([
-        menuRow("watch", "eye", s.watched ? "دنبال نکن (داشبورد و اعلان خاموش)" : "دنبال کن: داشبورد زنده + اعلان پایان", d),
-        menuRow("pilot", "autopilot", s.autopilot ? "خلبان خودکار: خاموش کن" : "خلبان خودکار: هر بار بیکار شد، پیام بعدی صف", d, "ok"),
-      ].join(""));
-      groups.push([
-        menuRow("model", "cpu", "عوض کردن مدل", d),
-        menuRow("effort", "gauge", "میزان فکر (effort)", d),
-        menuRow("compact", "shrink", "compact — فشرده کردن کانتکست", d),
-        menuRow("clear", "eraser", "clear — شروع گفتگوی تازه", d),
-        menuRow("rename", "pen", "تغییر نام", d),
-      ].join(""));
-      groups.push([
-        menuRow("shot", "camera", "اسکرین‌شات ترمینال به تلگرام", d),
-        menuRow("difffile", "file", "فایل diff به تلگرام", d),
-        menuRow("commit", "commit", "کامیت و پوش (توسط خود سشن)", d),
-        !s.channel && s.tmux ? menuRow("channel", "plug", "روشن کردن کانال inbox (بازشروع)", d, "spark") : "",
-      ].join(""));
-      groups.push(menuRow("close", "power", "بستن سشن", d, "danger"));
+      const a = s.activity || {};
+      const tile = (act, ic, label, sub = "", tone = "") =>
+        `<button class="tile ${tone}" data-act="${act}" ${d}>${icon(ic)}<span>${label}</span>${sub ? `<small>${esc(sub)}</small>` : ""}</button>`;
+      const sw = (act, ic, title, sub, on, tone) => `<button class="row tap" data-act="${act}" ${d}>
+        <span class="leading ${tone}">${icon(ic, "sm")}</span>
+        <div class="body"><div class="title">${title}</div><div class="meta">${sub}</div></div>
+        <span class="switch"><i class="${on ? "on" : ""}"></i></span></button>`;
+      body = `<div class="tiles">
+          ${tile("model", "cpu", "مدل", a.model ? modelLabel(a.model) : "")}
+          ${tile("effort", "gauge", "فکر", "effort")}
+          ${tile("later", "clock", "بعداً", "زمان‌دار")}
+          ${tile("compact", "shrink", "compact", "با تأیید", "warn")}
+        </div>
+        <div class="group">
+          ${sw("watch", "eye", "دنبال کن", "داشبورد زنده و اعلان پایان", s.watched, "")}
+          ${sw("pilot", "autopilot", "خلبان خودکار", "بیکار شد، پیام بعدی صف را بده", s.autopilot, "ok")}
+        </div>
+        <div class="group">
+          ${menuRow("rename", "pen", "تغییر نام", d)}
+          ${menuRow("clear", "eraser", "گفتگوی تازه (clear)", d)}
+          ${!s.channel && s.tmux ? menuRow("channel", "plug", "روشن کردن کانال inbox", d, "spark") : ""}
+          ${menuRow("close", "power", "بستن سشن", d, "danger")}
+        </div>`;
     } else {
-      groups.push(menuRow("resume", "play", "باز کردن زنده در tmux", d));
+      body = `<div class="group">${menuRow("resume", "play", "باز کردن زنده در tmux", d)}</div>`;
     }
-    openSheet(`<h3>${esc(s.name)}</h3><div class="scroll">${groups.map((g) => `<div class="group">${g}</div>`).join("")}</div>`);
+    openSheet(`<h3>${esc(s.name)}</h3><div class="scroll">${body}</div>`);
   }
 
   function choiceSheet(title, note, options, onPick) {
@@ -885,7 +905,14 @@
       case "pilot": { closeSheet(); const s = findSession(id); await sessionAction(id, "pilot", !(s && s.autopilot), s && s.autopilot ? "خلبان خودکار خاموش شد" : "خلبان خودکار روشن شد"); break; }
       case "model": choiceSheet("مدل", "", [["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["fable", "Fable"]], (m) => sessionAction(id, "model", m, `مدل ← ${m}`)); break;
       case "effort": choiceSheet("میزان فکر", "", [["low", "کم"], ["medium", "متوسط"], ["high", "زیاد"], ["xhigh", "خیلی زیاد"], ["max", "حداکثر"]], (v) => sessionAction(id, "effort", v, "effort عوض شد")); break;
-      case "compact": closeSheet(); await sessionAction(id, "compact", null, "compact شروع شد"); break;
+      case "compact": {
+        closeSheet();
+        const s = findSession(id);
+        if (await confirmBox(`کانتکست «${s ? s.name : "این سشن"}» فشرده شود؟ جزئیات گفتگو به یک خلاصه تبدیل می‌شود و برنمی‌گردد.`)) {
+          await sessionAction(id, "compact", "confirmed", "compact شروع شد");
+        }
+        break;
+      }
       case "clear": closeSheet(); if (await confirmBox("گفتگوی این سشن پاک شود و از نو شروع کند؟")) await sessionAction(id, "clear", null, "گفتگوی تازه شروع شد"); break;
       case "rename": { closeSheet(); const s = findSession(id); formSheet("تغییر نام", [{ name: "name", label: "اسم تازه", value: s ? s.name : "" }], "ذخیره", (v) => sessionAction(id, "rename", v.name, "اسم عوض شد")); break; }
       case "channel": {
@@ -899,6 +926,7 @@
       case "close": closeSheet(); if (await confirmBox("این سشن بسته شود؟ (گفتگو ذخیره می‌ماند و بعداً قابل باز کردن است)")) { await sessionAction(id, "close", null, "بسته شد"); } break;
       case "resume": closeSheet(); await sessionAction(id, "resume", null, "در tmux باز شد"); setTimeout(() => loadSession(id), 4000); break;
       case "later": {
+        closeSheet();
         const d = new Date(Date.now() + 3600e3);
         const def = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
         formSheet("بعداً بفرست", [{ name: "time", label: "ساعت", type: "time", value: def }, { name: "text", label: "پیام", type: "textarea", value: ($app.querySelector(".composer textarea") || {}).value || "" }], "زمان‌بندی کن", async (v) => {
@@ -1067,7 +1095,7 @@
       if (!token) await login();
       await loadOverview() || (await login(), await loadOverview());
     } catch (e) {
-      gate(inTelegram ? "اجازه‌ی دسترسی نیست" : "فقط از داخل تلگرام", inTelegram ? "این پنل فقط برای صاحب ربات باز می‌شود." : "این پنل را از دکمه‌ی «پنل» در ربات باز کن.");
+      gate(inTelegram ? "اجازه‌ی دسترسی نیست" : "فقط از داخل تلگرام", inTelegram ? "این پنل فقط برای صاحب ربات باز می‌شود." : "این پنل را از دکمه‌ی «Panel» در ربات باز کن.");
       return;
     }
     const deep = params.get("s") || (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param);

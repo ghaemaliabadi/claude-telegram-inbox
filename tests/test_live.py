@@ -356,6 +356,16 @@ class TestWebAppApi(HubCase):
         self.app.post("/api/queue/item", {"item": item, "action": "delete"})
         self.assertEqual(self.app.get("/api/queue", {"project": "Alpha"})["items"], [])
 
+    def test_compact_is_refused_without_the_confirmation(self):
+        called = []
+        self.hub.slash = lambda session, command: called.append(command) or Delivery(True, "channel")
+        with self.assertRaises(ApiError):
+            self.app.post("/api/action", {"id": self.session.session_id, "action": "compact"})
+        self.assertEqual(called, [])
+        self.app.post("/api/action", {"id": self.session.session_id, "action": "compact",
+                                      "value": "confirmed"})
+        self.assertEqual(called, ["/compact"])
+
     def test_media_cannot_escape_the_store(self):
         path = self.queue()
         message = self.store.load(path)
