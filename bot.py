@@ -159,7 +159,7 @@ TRANSCRIBE_SCRIPT = Path.home() / ".claude" / "skills" / "telegram-inbox" / "tra
 
 
 def transcribe_voice(path: Path) -> str:
-    """Voice to Persian text with the skill's own script (Groq whisper)."""
+    """Voice to Persian text with the skill's own script (OpenRouter qwen omni, Groq whisper fallback)."""
     if not TRANSCRIBE_SCRIPT.exists():
         return ""
     try:

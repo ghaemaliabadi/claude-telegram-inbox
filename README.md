@@ -168,8 +168,10 @@ Reply to any dashboard or card and the reply goes straight to that session. With
 threaded mode on (@BotFather → Bot Settings → Threaded Mode) every session gets
 its own topic, and writing in a topic talks to that session.
 
-Voice notes are transcribed on arrival (Groq Whisper, through the skill's
-`transcribe.sh`), and the text is added to the queued message.
+Voice notes are transcribed on arrival (OpenRouter `qwen/qwen3.8-omni-flash`,
+falling back to Groq Whisper, through the skill's `transcribe.sh`), and the text
+is added to the queued message. Put `OPENROUTER_API_KEY=...` in
+`~/.claude/telegram-inbox/.env`.
 
 ## The panel (Telegram Mini App)
 
