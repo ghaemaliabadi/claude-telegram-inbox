@@ -5,23 +5,65 @@
 # the session as channel events: nothing is typed into the terminal, so a draft
 # you left in the input box is never sent along, and delivery works mid-task.
 #
-# Claude Code shows a one-time warning for channels that are not on its
-# approved list; inside tmux that warning is accepted here, and nothing else.
+# Claude Code can stop at two dialogs before the input box appears, in either
+# order: the folder trust check ("Yes, I trust this folder") for a project it
+# has not opened before, and the warning for channels that are not on its
+# approved list. Inside tmux both are accepted here, and nothing else: trust
+# only for folders under the inbox's workspace roots.
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 CONFIG=$(printf '{"mcpServers":{"inbox":{"command":"python3","args":["%s/channel_server.py"]}}}' "$HERE")
 
 if [ -n "${TMUX_PANE:-}" ]; then
+  # CLAUDE_INBOX_TRUST_ROOTS (newline-separated) overrides the config, for tests
+  ROOTS=${CLAUDE_INBOX_TRUST_ROOTS:-}
+  [ -n "$ROOTS" ] || ROOTS=$(python3 -c '
+import json, os, sys
+try:
+    roots = json.load(open(sys.argv[1])).get("workspace_roots") or []
+except Exception:
+    roots = []
+print("\n".join(os.path.realpath(r) for r in (roots or ["/workspace"])))
+' "$HOME/.claude/telegram-inbox/config.json" 2>/dev/null || echo /workspace)
+  HERE_DIR=$(pwd -P)
+  TRUSTED=0
+  while IFS= read -r root; do
+    [ -n "$root" ] || continue
+    case "$HERE_DIR/" in "$root"/*) TRUSTED=1 ;; esac
+  done <<<"$ROOTS"
   (
-    for _ in $(seq 40); do
-      sleep 1.5
+    set +e
+    # Move the ❯ cursor onto the line matching $1, then press Enter.
+    choose() {
+      local want=$1 screen=$2 sel want_at sel_at
+      sel=$(grep -m1 '❯' <<<"$screen" || true)
+      if grep -q -- "$want" <<<"$sel"; then
+        tmux send-keys -t "$TMUX_PANE" Enter
+        return 0
+      fi
+      want_at=$(grep -n -m1 -- "$want" <<<"$screen" | cut -d: -f1)
+      sel_at=$(grep -n -m1 '❯' <<<"$screen" | cut -d: -f1)
+      if [ -n "$want_at" ] && [ -n "$sel_at" ] && [ "$want_at" -lt "$sel_at" ]; then
+        tmux send-keys -t "$TMUX_PANE" Up
+      else
+        tmux send-keys -t "$TMUX_PANE" Down
+      fi
+      return 1
+    }
+    for _ in $(seq 120); do
+      sleep 1
       screen=$(tmux capture-pane -p -t "$TMUX_PANE" 2>/dev/null) || break
       if grep -q "I am using this for local development" <<<"$screen"; then
-        tmux send-keys -t "$TMUX_PANE" Enter
-        break
+        choose "I am using this for local development" "$screen" && sleep 1.5
+        continue
       fi
-      # already past it: the input box is up
-      grep -q "bypass permissions\|? for shortcuts" <<<"$screen" && break
+      if grep -q "Yes, I trust this folder" <<<"$screen"; then
+        [ "$TRUSTED" = 1 ] || break   # not one of ours: leave it to a person
+        choose "Yes, I trust this folder" "$screen" && sleep 1.5
+        continue
+      fi
+      # past both: the input box is up
+      grep -q "bypass permissions\|? for shortcuts\|^ *❯ *$" <<<"$screen" && break
     done
   ) >/dev/null 2>&1 &
 fi
